@@ -1,6 +1,8 @@
 import hmac
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import func, select
@@ -32,6 +34,7 @@ from app.observability.audit import write_audit_log
 from app.storage.models import ApiKey, Session, User
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+logger = logging.getLogger("nira.gateway.auth")
 
 _PRIVILEGED_API_KEY_SCOPES = {
     "*",
@@ -48,12 +51,43 @@ def _client_ip(request: Request) -> str | None:
     return request.client.host if request.client else None
 
 
+async def _record_denied_audit(
+    request: Request,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str | None,
+    user_id: uuid.UUID | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Persist denied auth attempts in a dedicated session so HTTPException never drops them."""
+    session_factory = getattr(request.app.state, "session_factory", None)
+    if session_factory is None:
+        return
+    try:
+        async with session_factory() as audit_db:
+            await write_audit_log(
+                audit_db,
+                action=action,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                status="denied",
+                user_id=user_id,
+                ip_address=_client_ip(request),
+                details=details,
+            )
+            await audit_db.commit()
+    except Exception:
+        logger.exception("Failed persisting denied auth audit log (action=%s)", action)
+
+
 async def _issue_session_tokens(
     *,
     db: AsyncSession,
     user: User,
     request: Request,
     settings: Settings,
+    commit: bool = True,
 ) -> TokenResponse:
     session_id = uuid.uuid4()
     access_token, expires_in = create_access_token(
@@ -71,7 +105,10 @@ async def _issue_session_tokens(
         expires_at=refresh_exp,
     )
     db.add(session)
-    await db.flush()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,
@@ -92,13 +129,11 @@ async def register(
 ) -> TokenResponse:
     normalized_email = payload.email.strip().lower()
     if not settings.public_registration_enabled:
-        await write_audit_log(
-            db,
+        await _record_denied_audit(
+            request,
             action="auth.register",
             resource_type="user",
             resource_id=normalized_email,
-            status="denied",
-            ip_address=_client_ip(request),
             details={"reason": "public_registration_disabled"},
         )
         raise HTTPException(
@@ -133,7 +168,9 @@ async def register(
         ip_address=_client_ip(request),
         details={"role": assigned_role},
     )
-    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+    return await _issue_session_tokens(
+        db=db, user=user, request=request, settings=settings, commit=True
+    )
 
 
 @router.post(
@@ -153,13 +190,11 @@ async def bootstrap_admin(
     normalized_email = payload.email.strip().lower()
     expected = (settings.admin_bootstrap_token or "").strip()
     if not expected:
-        await write_audit_log(
-            db,
+        await _record_denied_audit(
+            request,
             action="auth.bootstrap_admin",
             resource_type="user",
             resource_id=normalized_email,
-            status="denied",
-            ip_address=_client_ip(request),
             details={"reason": "bootstrap_disabled"},
         )
         raise HTTPException(
@@ -168,13 +203,11 @@ async def bootstrap_admin(
         )
 
     if not x_bootstrap_token or not hmac.compare_digest(x_bootstrap_token.strip(), expected):
-        await write_audit_log(
-            db,
+        await _record_denied_audit(
+            request,
             action="auth.bootstrap_admin",
             resource_type="user",
             resource_id=normalized_email,
-            status="denied",
-            ip_address=_client_ip(request),
             details={"reason": "invalid_bootstrap_token"},
         )
         raise HTTPException(
@@ -217,7 +250,7 @@ async def bootstrap_admin(
         details={"method": "api"},
     )
     return await _issue_session_tokens(
-        db=db, user=admin_user, request=request, settings=settings
+        db=db, user=admin_user, request=request, settings=settings, commit=True
     )
 
 
@@ -232,19 +265,25 @@ async def login(
     normalized_email = payload.email.strip().lower()
     user = await db.scalar(select(User).where(User.email == normalized_email))
     if not user or not verify_password(payload.password, user.password_hash):
-        await write_audit_log(
-            db,
+        await _record_denied_audit(
+            request,
             action="auth.login",
             resource_type="user",
             resource_id=normalized_email,
-            status="denied",
-            ip_address=_client_ip(request),
             details={"reason": "invalid_credentials"},
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password"
         )
     if not user.is_active:
+        await _record_denied_audit(
+            request,
+            action="auth.login",
+            resource_type="user",
+            resource_id=str(user.id),
+            user_id=user.id,
+            details={"reason": "user_disabled"},
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="User account disabled"
         )
@@ -258,7 +297,9 @@ async def login(
         user_id=user.id,
         ip_address=_client_ip(request),
     )
-    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+    return await _issue_session_tokens(
+        db=db, user=user, request=request, settings=settings, commit=True
+    )
 
 
 @router.post("/refresh", response_model=TokenResponse)
@@ -302,9 +343,11 @@ async def refresh_session(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive or missing"
         )
 
-    # Rotate refresh session
+    # Rotate refresh session and issue replacement in one atomic commit
     session.revoked_at = now
-    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+    return await _issue_session_tokens(
+        db=db, user=user, request=request, settings=settings, commit=True
+    )
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -332,6 +375,7 @@ async def logout(
         user_id=actor.user_id,
         ip_address=_client_ip(request),
     )
+    await db.commit()
 
 
 @router.get("/me", response_model=UserMeResponse)
@@ -404,6 +448,7 @@ async def create_api_key(
         ip_address=_client_ip(request),
         details={"prefix": prefix, "scopes": cleaned_scopes},
     )
+    await db.commit()
     return ApiKeyCreatedResponse(
         id=api_key.id,
         name=api_key.name,
@@ -470,3 +515,4 @@ async def revoke_api_key(
         user_id=actor.user_id,
         ip_address=_client_ip(request),
     )
+    await db.commit()

@@ -115,6 +115,31 @@ def test_public_registration_disabled_and_controlled_admin_bootstrap(tmp_path: P
         )
         assert dup_boot.status_code == 409
 
+        # 5. Denied attempts persist AuditLog(status='denied') even when HTTPException raised
+        bad_login = client.post(
+            "/api/v1/auth/login",
+            json={"email": "denied-unit@example.com", "password": "wrong"},
+        )
+        assert bad_login.status_code == 401
+
+        from sqlalchemy import select
+
+        from app.storage.models import AuditLog
+
+        async def _fetch_denied() -> list[tuple[str, str]]:
+            async with client.app.state.session_factory() as db:
+                rows = (
+                    await db.scalars(
+                        select(AuditLog).where(AuditLog.status == "denied")
+                    )
+                ).all()
+                return [(r.action, r.resource_id or "") for r in rows]
+
+        denied_pairs = asyncio.run(_fetch_denied())
+        assert ("auth.register", "attacker@example.com") in denied_pairs
+        assert ("auth.bootstrap_admin", "admin@example.com") in denied_pairs
+        assert ("auth.login", "denied-unit@example.com") in denied_pairs
+
 
 def test_auth_endpoints_enforce_rate_limiting(tmp_path: Path) -> None:
     with _build_hardened_client(tmp_path, auth_rpm=2) as client:

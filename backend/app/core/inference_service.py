@@ -5,6 +5,7 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
+import anyio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.registry.service import ModelRegistryService
@@ -359,11 +360,23 @@ class CoreInferenceService:
             await target_db.commit()
 
         try:
-            if self.session_factory is not None:
-                async with self.session_factory() as persist_db:
-                    await _write_records(persist_db)
-            else:
-                await _write_records(fallback_db)
+            with anyio.CancelScope(shield=True):
+                with anyio.fail_after(5.0):
+                    if self.session_factory is not None:
+                        async with self.session_factory() as persist_db:
+                            try:
+                                await _write_records(persist_db)
+                            except Exception:
+                                if persist_db.in_transaction():
+                                    await persist_db.rollback()
+                                raise
+                    else:
+                        try:
+                            await _write_records(fallback_db)
+                        except Exception:
+                            if fallback_db.in_transaction():
+                                await fallback_db.rollback()
+                            raise
         except Exception:
             logger.exception(
                 "Failed persisting stream audit/messages (request_id=%s, status=%s)",
@@ -407,6 +420,10 @@ class CoreInferenceService:
         upstream = adapter.chat_stream(gen_req)
         captured_request_id = request_id_ctx.get()
         user_text = _flatten_message_text(messages)
+        # Commit routing trace / auth metadata before opening a long-lived SSE stream
+        # so the request session holds no open DB write transaction during generation.
+        if db.in_transaction():
+            await db.commit()
 
         async def _observed_stream() -> AsyncIterator[StreamChunk]:
             collected: list[str] = []
@@ -435,28 +452,30 @@ class CoreInferenceService:
                 err_msg = str(exc)
                 raise
             finally:
-                aclose = getattr(upstream, "aclose", None)
-                if callable(aclose):
-                    try:
-                        await aclose()
-                    except Exception:
-                        logger.debug("Ignoring error closing upstream stream", exc_info=True)
-                metrics = final_chunk.metrics if final_chunk else None
-                await self._finalize_stream_persistence(
-                    fallback_db=db,
-                    actor=actor,
-                    model_row=model_row,
-                    conversation_id=conversation_id,
-                    user_content=user_text,
-                    assistant_content="".join(collected),
-                    routing_decision=routing_decision,
-                    stream_status=stream_status,
-                    stream_completed=stream_completed,
-                    metrics=metrics,
-                    err_msg=err_msg,
-                    ip_address=ip_address,
-                    request_id=captured_request_id,
-                )
+                with anyio.CancelScope(shield=True):
+                    aclose = getattr(upstream, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            with anyio.fail_after(3.0):
+                                await aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing upstream stream", exc_info=True)
+                    metrics = final_chunk.metrics if final_chunk else None
+                    await self._finalize_stream_persistence(
+                        fallback_db=db,
+                        actor=actor,
+                        model_row=model_row,
+                        conversation_id=conversation_id,
+                        user_content=user_text,
+                        assistant_content="".join(collected),
+                        routing_decision=routing_decision,
+                        stream_status=stream_status,
+                        stream_completed=stream_completed,
+                        metrics=metrics,
+                        err_msg=err_msg,
+                        ip_address=ip_address,
+                        request_id=captured_request_id,
+                    )
 
         return model_row, _observed_stream(), routing_decision
 
