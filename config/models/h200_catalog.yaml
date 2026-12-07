@@ -1,0 +1,389 @@
+# ==============================================================================
+# NIRA SPACE — H200 Multimodal Model Catalog (Declarative Readiness Manifest)
+# Verified against official Hugging Face & GitHub metadata on 2026-12-06.
+#
+# IMPORTANT:
+#   - This file is a declarative catalog extension aligned with the existing
+#     ModelRegistry schema (`ModelRecordORM`). It does NOT create a parallel
+#     runtime registry, does NOT trigger weight downloads, and does NOT modify
+#     active production profiles (`prod-h200-dual`, `prod-h200-bf16-sequential`).
+#   - Every entry MUST start as:
+#       download_status: "not_downloaded"
+#       validation_status: "unvalidated"
+#       availability_status: "catalogued"
+#       routable: false
+# ==============================================================================
+
+catalog_version: "1.0.0"
+verified_at: "2026-12-06"
+verification_method: "huggingface_hub_api + official_model_cards + github_repos (no_weights_downloaded)"
+
+target_hardware:
+  gpu_name: "NVIDIA H200"
+  gpu_count: 2
+  vram_per_gpu_gb: 141.0
+  nvlink_interconnect: true
+  unified_memory_assumed: false
+  max_combined_gpu_utilization: 0.90
+  safety_headroom_gb_per_gpu: 14.0
+
+models:
+  - model_id: "qwen3-6-35b-a3b-fp8"
+    model_name: "Qwen/Qwen3.6-35B-A3B-FP8"
+    model_family: "language_multimodal"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "c653bba46dfa"
+    source_url: "https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8"
+    code_repo_url: "https://github.com/QwenLM/Qwen3.5"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF frontmatter and root LICENSE file; not gated"
+    modalities_input: ["text", "image", "video"]
+    modalities_output: ["text"]
+    parameter_count: "35.95B total (~3B active MoE; 34.45B F8_E4M3 + 1.50B BF16)"
+    precision: "FP8_E4M3 + BF16 (visual/MTP/norms)"
+    quantization: "FP8 (block-128 E4M3)"
+    artifact_size: 34.92
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 37.49
+    artifact_size_source: "published_hf_api"
+    inference_engine: "vllm"
+    engine_version: ">=0.19.0 (or sglang>=0.5.10)"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 75.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [0]
+    supported_profiles: ["h200-catalog-fp8-primary"]
+    maximum_context: 262144
+    maximum_resolution: "native Qwen3.6 vision encoder (224k video tokens override supported)"
+    maximum_video_duration: null
+    concurrency_limit: 16
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Primary NIRA Prime + Vision/Video-Understanding VLM candidate. YaRN allows up to 1,010,000 tokens. Requires --reasoning-parser qwen3 --tool-call-parser qwen3_coder."
+
+  - model_id: "qwen3-6-35b-a3b-bf16"
+    model_name: "Qwen/Qwen3.6-35B-A3B"
+    model_family: "language_multimodal"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "345d467b117d"
+    source_url: "https://huggingface.co/Qwen/Qwen3.6-35B-A3B"
+    code_repo_url: "https://github.com/QwenLM/Qwen3.5"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF frontmatter and root LICENSE file; not gated"
+    modalities_input: ["text", "image", "video"]
+    modalities_output: ["text"]
+    parameter_count: "35.95B total (~3B active MoE; 35.95B BF16)"
+    precision: "BF16"
+    quantization: "none (BF16)"
+    artifact_size: 66.99
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 71.93
+    artifact_size_source: "published_hf_api"
+    inference_engine: "vllm"
+    engine_version: ">=0.19.0 (or sglang>=0.5.10)"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 112.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [0]
+    supported_profiles: ["h200-catalog-bf16-alt"]
+    maximum_context: 262144
+    maximum_resolution: "native Qwen3.6 vision encoder"
+    maximum_video_duration: null
+    concurrency_limit: 12
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Official BF16 Hugging Face repository is Qwen/Qwen3.6-35B-A3B (a -BF16 suffixed repo does not exist and returns HTTP 401). Can run on GPU 0 alone (~112 GB est.) or TP=2 over NVLink."
+
+  - model_id: "qwen-image-2512"
+    model_name: "Qwen/Qwen-Image-2512"
+    model_family: "image_generation"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "25468b98e327"
+    source_url: "https://huggingface.co/Qwen/Qwen-Image-2512"
+    code_repo_url: "https://github.com/QwenLM/Qwen-Image"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF frontmatter and GitHub LICENSE; no root LICENSE file inside HF repo; not gated"
+    modalities_input: ["text"]
+    modalities_output: ["image"]
+    parameter_count: "20.43B MMDiT + Qwen2.5-VL text_encoder (15.45 GiB) + VAE (0.24 GiB)"
+    precision: "BF16"
+    quantization: "none (BF16)"
+    artifact_size: 53.74
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 57.70
+    artifact_size_source: "published_hf_api"
+    inference_engine: "diffusers"
+    engine_version: ">=0.36.0.dev0 (QwenImagePipeline)"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 68.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-fp8-primary", "h200-catalog-media-lease"]
+    maximum_context: null
+    maximum_resolution: "1664x928 (16:9), 1328x1328 (1:1), 928x1664 (9:16)"
+    maximum_video_duration: null
+    concurrency_limit: 1
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Strictly text-to-image on this checkpoint. Image-conditioned editing belongs to separate checkpoints (e.g. Qwen-Image-Edit-2511) and must be catalogued separately before enabling image editing."
+
+  - model_id: "wan2-2-ti2v-5b"
+    model_name: "Wan-AI/Wan2.2-TI2V-5B"
+    model_family: "video_generation"
+    provider: "Wan-AI (Alibaba Wan Team)"
+    revision: "921dbaf3f167"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B"
+    code_repo_url: "https://github.com/Wan-Video/Wan2.2"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 with responsible-use notice in README (LICENSE.txt in GitHub, no root LICENSE file in HF repo); not gated"
+    modalities_input: ["text", "image"]
+    modalities_output: ["video"]
+    parameter_count: "5B dense DiT (18.63 GiB) + umT5-XXL (10.58 GiB) + Wan2.2-VAE (2.63 GiB)"
+    precision: "BF16 + VAE (.safetensors + .pth)"
+    quantization: "none"
+    artifact_size: 31.85
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 34.20
+    artifact_size_source: "published_hf_api"
+    inference_engine: "wan2.2-pytorch"
+    engine_version: "Wan-Video/Wan2.2 main (PyTorch + FlashAttention3; Diffusers alt available)"
+    minimum_vram: 24.0
+    vram_minimum_source: "documented"
+    recommended_vram: 80.0
+    vram_recommendation_source: "documented_no_offload"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-media-lease"]
+    maximum_context: null
+    maximum_resolution: "1280x704 / 704x1280 (720P@24fps)"
+    maximum_video_duration: 5.0
+    concurrency_limit: 1
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Documented >=24 GB with --offload_model True --convert_model_dtype --t5_cpu, or >=80 GB without offload."
+
+  - model_id: "wan2-2-t2v-a14b"
+    model_name: "Wan-AI/Wan2.2-T2V-A14B"
+    model_family: "video_generation"
+    provider: "Wan-AI (Alibaba Wan Team)"
+    revision: "c8c270b13ee0"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.2-T2V-A14B"
+    code_repo_url: "https://github.com/Wan-Video/Wan2.2"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 with responsible-use notice in README (LICENSE.txt in GitHub, no root LICENSE file in HF repo); not gated"
+    modalities_input: ["text"]
+    modalities_output: ["video"]
+    parameter_count: "27B MoE total (14B active/step: high_noise 53.23 GiB + low_noise 53.23 GiB) + umT5-XXL (10.58 GiB) + Wan2.1-VAE (0.47 GiB)"
+    precision: "BF16 (.safetensors + .pth)"
+    quantization: "none"
+    artifact_size: 117.53
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 126.20
+    artifact_size_source: "published_hf_api"
+    inference_engine: "wan2.2-pytorch"
+    engine_version: "Wan-Video/Wan2.2 main (PyTorch + FlashAttention3; Diffusers alt available)"
+    minimum_vram: 80.0
+    vram_minimum_source: "documented"
+    recommended_vram: 120.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-video-exclusive"]
+    maximum_context: null
+    maximum_resolution: "1280x720 (480P / 720P)"
+    maximum_video_duration: 5.0
+    concurrency_limit: 1
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Documented >=80 GB single-GPU with --offload_model True --convert_model_dtype. Requires EXCLUSIVE GPU 1 lease during Phase 4 (never share GPU 1 with Qwen-Image-2512)."
+
+  - model_id: "wan2-2-i2v-a14b"
+    model_name: "Wan-AI/Wan2.2-I2V-A14B"
+    model_family: "video_generation"
+    provider: "Wan-AI (Alibaba Wan Team)"
+    revision: "206a9ee1b7bf"
+    source_url: "https://huggingface.co/Wan-AI/Wan2.2-I2V-A14B"
+    code_repo_url: "https://github.com/Wan-Video/Wan2.2"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 with responsible-use notice in README (LICENSE.txt in GitHub, no root LICENSE file in HF repo); not gated"
+    modalities_input: ["image", "text"]
+    modalities_output: ["video"]
+    parameter_count: "27B MoE total (14B active/step: high_noise 53.23 GiB + low_noise 53.23 GiB) + umT5-XXL (10.58 GiB) + Wan2.1-VAE (0.47 GiB)"
+    precision: "BF16 (.safetensors + .pth)"
+    quantization: "none"
+    artifact_size: 117.54
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 126.21
+    artifact_size_source: "published_hf_api"
+    inference_engine: "wan2.2-pytorch"
+    engine_version: "Wan-Video/Wan2.2 main (PyTorch + FlashAttention3; Diffusers alt available)"
+    minimum_vram: 80.0
+    vram_minimum_source: "documented"
+    recommended_vram: 120.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-video-exclusive"]
+    maximum_context: null
+    maximum_resolution: "1280x720 (480P / 720P)"
+    maximum_video_duration: 5.0
+    concurrency_limit: 1
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Documented >=80 GB single-GPU with --offload_model True. Requires EXCLUSIVE GPU 1 lease during Phase 4 (never share GPU 1 with Qwen-Image-2512)."
+
+  - model_id: "qwen3-asr-1-7b"
+    model_name: "Qwen/Qwen3-ASR-1.7B"
+    model_family: "audio_recognition"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "7278e1e70fe2"
+    source_url: "https://huggingface.co/Qwen/Qwen3-ASR-1.7B"
+    code_repo_url: "https://github.com/QwenLM/Qwen3-ASR"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF frontmatter and GitHub LICENSE; no root LICENSE file in HF repo; not gated"
+    modalities_input: ["audio"]
+    modalities_output: ["text"]
+    parameter_count: "2.35B total (2,349,217,408 BF16)"
+    precision: "BF16"
+    quantization: "none (BF16)"
+    artifact_size: 4.38
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 4.70
+    artifact_size_source: "published_hf_api"
+    inference_engine: "qwen-asr"
+    engine_version: "qwen-asr[vllm] | transformers + flash-attn"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 10.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-fp8-primary", "h200-catalog-audio-resident"]
+    maximum_context: null
+    maximum_resolution: null
+    maximum_video_duration: null
+    concurrency_limit: 16
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Supports 30 languages (incl. Spanish) + 22 dialects. Word/segment timestamps require optional companion Qwen/Qwen3-ForcedAligner-0.6B (up to 5 min); streaming mode does not emit timestamps."
+
+  - model_id: "qwen3-tts-12hz-1-7b-customvoice"
+    model_name: "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    model_family: "audio_generation"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "0c0e3051f131"
+    source_url: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+    code_repo_url: "https://github.com/QwenLM/Qwen3-TTS"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF frontmatter and GitHub LICENSE; no root LICENSE file in HF repo; not gated"
+    modalities_input: ["text"]
+    modalities_output: ["audio"]
+    parameter_count: "1.92B total (1,916,676,352 BF16 incl. speech_tokenizer)"
+    precision: "BF16"
+    quantization: "none (BF16)"
+    artifact_size: 4.21
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 4.52
+    artifact_size_source: "published_hf_api"
+    inference_engine: "qwen-tts"
+    engine_version: "QwenLM/Qwen3-TTS main (transformers + flash-attn)"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 8.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-fp8-primary", "h200-catalog-audio-resident"]
+    maximum_context: null
+    maximum_resolution: null
+    maximum_video_duration: null
+    concurrency_limit: 8
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Supports Spanish generation and Dual-Track streaming (~97 ms documented first packet), BUT all 9 preset speakers are native zh/en/ja/ko. Benchmark Mexican Spanish cross-lingual naturalness or add VoiceDesign/Base."
+
+  - model_id: "qwen3-embedding-0-6b"
+    model_name: "Qwen/Qwen3-Embedding-0.6B"
+    model_family: "rag_embedding"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "97b0c614be4d"
+    source_url: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B"
+    code_repo_url: "https://github.com/QwenLM/Qwen3-Embedding"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF YAML frontmatter; no root LICENSE file in HF repo or GitHub root (confirm before prod); not gated"
+    modalities_input: ["text"]
+    modalities_output: ["embedding"]
+    parameter_count: "0.60B (595,776,512 BF16)"
+    precision: "BF16"
+    quantization: "none (BF16/FP16)"
+    artifact_size: 1.12
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 1.21
+    artifact_size_source: "published_hf_api"
+    inference_engine: "tei"
+    engine_version: "tei>=1.7.2 | sentence-transformers>=2.7.0 | vllm>=0.8.5"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 3.5
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-fp8-primary", "h200-catalog-rag-resident"]
+    maximum_context: 32768
+    maximum_resolution: null
+    maximum_video_duration: null
+    concurrency_limit: 64
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "Outputs up to 1024-d vectors (MRL 32-1024), matching existing pgvector column DocumentChunk.embedding = Vector(1024)."
+
+  - model_id: "qwen3-reranker-8b"
+    model_name: "Qwen/Qwen3-Reranker-8B"
+    model_family: "rag_reranking"
+    provider: "Qwen (Alibaba Cloud)"
+    revision: "77d193c791ed"
+    source_url: "https://huggingface.co/Qwen/Qwen3-Reranker-8B"
+    code_repo_url: "https://github.com/QwenLM/Qwen3-Embedding"
+    license: "apache-2.0"
+    license_verified_details: "Apache-2.0 declared in HF YAML frontmatter; no root LICENSE file in HF repo or GitHub root (confirm before prod); not gated"
+    modalities_input: ["text"]
+    modalities_output: ["rerank_score"]
+    parameter_count: "8.19B (8,188,548,096 BF16)"
+    precision: "BF16"
+    quantization: "none (BF16/FP16)"
+    artifact_size: 15.27
+    artifact_size_unit: "GiB"
+    artifact_size_decimal_gb: 16.39
+    artifact_size_source: "published_hf_api"
+    inference_engine: "sentence-transformers"
+    engine_version: "sentence-transformers (CrossEncoder) | transformers>=4.51.0 (TEI pending/incompatible without conversion)"
+    minimum_vram: null
+    vram_minimum_source: "pending"
+    recommended_vram: 22.0
+    vram_recommendation_source: "estimated"
+    recommended_gpu: [1]
+    supported_profiles: ["h200-catalog-fp8-primary", "h200-catalog-rag-resident"]
+    maximum_context: 32768
+    maximum_resolution: null
+    maximum_video_duration: null
+    concurrency_limit: 16
+    download_status: "not_downloaded"
+    validation_status: "unvalidated"
+    availability_status: "catalogued"
+    routable: false
+    notes: "CausalLM yes/no logit reranker (config.json max_position_embeddings=40960, model card documents 32k). Official model card omits TEI; target Sentence Transformers CrossEncoder or vLLM score API."
