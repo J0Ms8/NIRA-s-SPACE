@@ -32,6 +32,9 @@ class AdapterManager:
     def register(self, runtime: str, factory_fn: AdapterFactoryFn) -> None:
         self._factories[runtime.strip().lower()] = factory_fn
 
+    def supports_runtime(self, runtime: str) -> bool:
+        return runtime.strip().lower() in self._factories
+
     def get_adapter(self, runtime: str, endpoint: str) -> InferenceAdapter:
         key_runtime = runtime.strip().lower()
         key_endpoint = endpoint.strip().rstrip("/")

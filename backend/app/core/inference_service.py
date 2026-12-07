@@ -204,7 +204,11 @@ class CoreInferenceService:
                 required_input_modalities=req_mods,
             )
 
-        if max_tokens is not None and max_tokens > model_row.context_window:
+        if (
+            max_tokens is not None
+            and model_row.context_window is not None
+            and max_tokens > model_row.context_window
+        ):
             raise InvalidInferenceRequestError(
                 f"max_tokens={max_tokens} exceeds model '{model_row.id}' "
                 f"context_window={model_row.context_window}"
@@ -226,6 +230,38 @@ class CoreInferenceService:
             timeout_seconds=timeout_seconds,
         )
         return model_row, gen_req, routing_decision
+
+    async def _reverify_pre_execution(
+        self,
+        db: AsyncSession,
+        *,
+        model_id: str,
+        messages: list[ChatMessage],
+        stream: bool,
+        tools: list[dict[str, Any]] | None,
+        response_format: dict[str, Any] | str | None,
+        max_tokens: int | None,
+        routing_decision: RoutingDecision | None,
+    ) -> ModelRecordORM:
+        """Re-check model eligibility against fresh DB state right before invoking runtime."""
+        if routing_decision is not None:
+            req_caps = list(routing_decision.required_capabilities)
+            req_mods = list(routing_decision.modality)
+        else:
+            req_caps, req_mods = infer_requirements(
+                messages=messages,
+                stream=stream,
+                tools=tools,
+                response_format=response_format,
+            )
+
+        return await self.registry.assert_execution_eligible(
+            db,
+            model_id,
+            required_capabilities=req_caps,
+            required_input_modalities=req_mods,
+            max_tokens=max_tokens,
+        )
 
     async def chat_completion(
         self,
@@ -258,6 +294,16 @@ class CoreInferenceService:
             response_format=response_format,
             conversation_id=conversation_id,
             timeout_seconds=timeout_seconds,
+        )
+        model_row = await self._reverify_pre_execution(
+            db,
+            model_id=model_row.id,
+            messages=messages,
+            stream=False,
+            tools=tools,
+            response_format=response_format,
+            max_tokens=max_tokens,
+            routing_decision=routing_decision,
         )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
         try:
@@ -415,6 +461,16 @@ class CoreInferenceService:
             response_format=response_format,
             conversation_id=conversation_id,
             timeout_seconds=timeout_seconds,
+        )
+        model_row = await self._reverify_pre_execution(
+            db,
+            model_id=model_row.id,
+            messages=messages,
+            stream=True,
+            tools=tools,
+            response_format=response_format,
+            max_tokens=max_tokens,
+            routing_decision=routing_decision,
         )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
         upstream = adapter.chat_stream(gen_req)

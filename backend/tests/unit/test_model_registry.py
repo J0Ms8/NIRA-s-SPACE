@@ -70,6 +70,10 @@ def _sample_register(model_id: str = "tiny-test", vram: float = 1.0) -> ModelReg
         priority=50,
         context_window=4096,
         max_concurrency=2,
+        enabled=True,
+        download_status="downloaded",
+        validation_status="validated",
+        availability_status="available",
     )
 
 

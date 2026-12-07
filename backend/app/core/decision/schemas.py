@@ -168,7 +168,7 @@ class CandidateModelInfo(BaseModel):
     capabilities: list[str] = Field(default_factory=list)
     input_modalities: list[str] = Field(default_factory=list)
     estimated_vram_gb: float = 0.0
-    context_window: int = 4096
+    context_window: int | None = 4096
     priority: int = 50
     enabled: bool = True
     runtime_available: bool = False

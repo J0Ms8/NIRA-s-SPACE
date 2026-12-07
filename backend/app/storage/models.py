@@ -104,16 +104,38 @@ class ModelRecordORM(Base):
     gpu_assignment: Mapped[dict[str, Any]] = mapped_column(PortableJSON, nullable=False)
     residency_policy: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="configured", nullable=False)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     runtime_available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     health_status: Mapped[str] = mapped_column(String(32), default="unknown", nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
-    context_window: Mapped[int] = mapped_column(Integer, default=4096, nullable=False)
+    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_concurrency: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     experimental_local: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     inference_config: Mapped[dict[str, Any]] = mapped_column(
         PortableJSON, default=dict, nullable=False
+    )
+    model_family: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    license: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    parameter_count: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    precision: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    engine_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    minimum_vram_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    supported_profiles: Mapped[list[str]] = mapped_column(
+        PortableJSON, default=list, nullable=False
+    )
+    maximum_resolution: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    maximum_video_duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
+    download_status: Mapped[str] = mapped_column(
+        String(32), default="not_downloaded", nullable=False
+    )
+    validation_status: Mapped[str] = mapped_column(
+        String(32), default="unvalidated", nullable=False
+    )
+    availability_status: Mapped[str] = mapped_column(
+        String(32), default="catalogued", nullable=False
     )
     last_health_check_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -334,3 +356,10 @@ class AuditLog(Base):
 
 Index("ix_audit_logs_created_at", AuditLog.created_at)
 Index("ix_routing_logs_created_at", RoutingLog.created_at)
+Index(
+    "ix_models_governance_routable",
+    ModelRecordORM.enabled,
+    ModelRecordORM.download_status,
+    ModelRecordORM.validation_status,
+    ModelRecordORM.availability_status,
+)

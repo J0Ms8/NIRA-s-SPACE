@@ -3,9 +3,8 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
-from app.core.registry.service import ModelRegistryService
+from app.core.registry.service import ModelRegistryService, is_model_governance_routable
 from app.core.router.schemas import FallbackRecord, RoutingDecision, TaskAnalysis
-from app.inference.errors import CapabilityMismatchError
 from app.storage.models import ModelRecordORM
 
 _ENGINE_CAPABILITIES = {
@@ -19,7 +18,11 @@ _ENGINE_CAPABILITIES = {
 }
 
 
-def _candidate_summary(row: ModelRecordORM) -> dict[str, Any]:
+def _candidate_summary(
+    row: ModelRecordORM,
+    *,
+    eligibility_reasons: list[str] | None = None,
+) -> dict[str, Any]:
     return {
         "model_id": row.id,
         "name": row.name,
@@ -29,9 +32,13 @@ def _candidate_summary(row: ModelRecordORM) -> dict[str, Any]:
         "input_modalities": list((row.modalities or {}).get("input", ["text"])),
         "estimated_vram_gb": float(row.estimated_vram_gb),
         "enabled": bool(row.enabled),
+        "download_status": str(row.download_status),
+        "validation_status": str(row.validation_status),
+        "availability_status": str(row.availability_status),
         "runtime_available": bool(row.runtime_available),
         "health_status": str(row.health_status),
-        "routable": bool(row.enabled and row.runtime_available and row.health_status == "healthy"),
+        "routable": is_model_governance_routable(row),
+        "eligibility_reasons": list(eligibility_reasons or []),
     }
 
 
@@ -71,7 +78,28 @@ class ModelSelector:
         required_mods: list[str],
         max_tokens: int | None,
     ) -> bool:
-        if max_tokens is not None and max_tokens > row.context_window:
+        eligible, _ = self.registry.evaluate_eligibility(
+            row,
+            required_capabilities=required_caps,
+            required_input_modalities=required_mods,
+            max_tokens=max_tokens,
+        )
+        return eligible
+
+    def _matches_spec_only(
+        self,
+        row: ModelRecordORM,
+        *,
+        required_caps: list[str],
+        required_mods: list[str],
+        max_tokens: int | None,
+    ) -> bool:
+        """Check capability/modality/context fit regardless of runtime/download availability."""
+        if (
+            max_tokens is not None
+            and row.context_window is not None
+            and max_tokens > row.context_window
+        ):
             return False
         try:
             self.registry.validate_capabilities(
@@ -80,7 +108,7 @@ class ModelSelector:
                 required_input_modalities=required_mods,
             )
             return True
-        except CapabilityMismatchError:
+        except Exception:
             return False
 
     def _score_candidate(
@@ -125,27 +153,34 @@ class ModelSelector:
         max_tokens: int | None = None,
     ) -> RoutingDecision:
         all_models = await self.registry.list_models(db)
-        routable_models = [
-            m
-            for m in all_models
-            if m.enabled and m.runtime_available and m.health_status == "healthy"
-        ]
+        routable_models = [m for m in all_models if is_model_governance_routable(m)]
 
-        # On-demand probe if nothing is currently marked runtime_available
-        if all_models and not routable_models:
+        # On-demand probe only if governed models exist and need runtime health confirmation
+        has_governed_candidates = any(
+            m.enabled
+            and m.download_status == "downloaded"
+            and m.validation_status == "validated"
+            and m.availability_status == "available"
+            for m in all_models
+        )
+        if has_governed_candidates and not routable_models:
             await self.registry.check_health(db)
             all_models = await self.registry.list_models(db)
-            routable_models = [
-                m
-                for m in all_models
-                if m.enabled and m.runtime_available and m.health_status == "healthy"
-            ]
+            routable_models = [m for m in all_models if is_model_governance_routable(m)]
 
-        candidates_summary = [_candidate_summary(m) for m in all_models]
         input_mods = list(analysis.modality)
         hard_caps = list(analysis.required_capabilities)
+        candidates_summary = []
+        for m in all_models:
+            _, reasons = self.registry.evaluate_eligibility(
+                m,
+                required_capabilities=hard_caps,
+                required_input_modalities=input_mods,
+                max_tokens=max_tokens,
+            )
+            candidates_summary.append(_candidate_summary(m, eligibility_reasons=reasons))
 
-        # 1. Check strictly compatible routable candidates
+        # 1. Check strictly compatible routable & resource-eligible candidates
         compatible = [
             m
             for m in routable_models
@@ -211,12 +246,12 @@ class ModelSelector:
                 **_trace_fields(analysis, candidates_summary, policy_override=policy_copy),
             )
 
-        # 3. Check if an unavailable/disabled ideal specialist existed in the full registry
+        # 3. Check if an unavailable/unvalidated ideal specialist existed in the full registry
         all_with_pref = [
             m
             for m in all_models
             if analysis.preferred_capabilities
-            and self._is_compatible(
+            and self._matches_spec_only(
                 m,
                 required_caps=hard_caps + analysis.preferred_capabilities,
                 required_mods=input_mods,
@@ -271,7 +306,10 @@ class ModelSelector:
                 f"Preferred specialist '{unavailable_spec.id}' is disabled"
                 if not unavailable_spec.enabled
                 else f"Preferred specialist '{unavailable_spec.id}' is unavailable "
-                f"(health={unavailable_spec.health_status})"
+                f"(download={unavailable_spec.download_status}, "
+                f"validation={unavailable_spec.validation_status}, "
+                f"availability={unavailable_spec.availability_status}, "
+                f"health={unavailable_spec.health_status})"
             )
             fallback_record = FallbackRecord(
                 occurred=True,

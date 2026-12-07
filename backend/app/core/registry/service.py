@@ -54,10 +54,27 @@ def _resolve_endpoint_placeholders(raw: str, settings: Settings) -> str:
     )
 
 
+def is_model_governance_routable(row: ModelRecordORM) -> bool:
+    """Return True only when governance, operational health, and resource invariants all pass."""
+    cfg = dict(row.inference_config or {})
+    if bool(cfg.get("execution_restricted", False)) or bool(cfg.get("restricted_reason")):
+        return False
+    return bool(
+        row.enabled
+        and row.download_status == "downloaded"
+        and row.validation_status == "validated"
+        and row.availability_status == "available"
+        and row.runtime_available
+        and row.health_status == "healthy"
+        and row.status != "disabled"
+        and bool((row.endpoint or "").strip())
+        and row.max_concurrency >= 1
+    )
+
+
 def orm_to_public(row: ModelRecordORM) -> ModelPublicResponse:
     caps_list = list(row.capabilities or [])
     gpu_assign = GPUAssignment.model_validate(row.gpu_assignment)
-    routable = bool(row.enabled and row.runtime_available and row.health_status == "healthy")
     return ModelPublicResponse(
         model_id=row.id,
         name=row.name,
@@ -81,10 +98,24 @@ def orm_to_public(row: ModelRecordORM) -> ModelPublicResponse:
         runtime_available=row.runtime_available,
         is_active=row.is_active,
         health_status=row.health_status,
-        routable=routable,
+        routable=is_model_governance_routable(row),
         status=row.status,
         experimental_local=row.experimental_local,
         inference_config=dict(row.inference_config or {}),
+        model_family=row.model_family,
+        revision=row.revision,
+        source_url=row.source_url,
+        license=row.license,
+        parameter_count=row.parameter_count,
+        precision=row.precision,
+        engine_version=row.engine_version,
+        minimum_vram_gb=row.minimum_vram_gb,
+        supported_profiles=list(row.supported_profiles or []),
+        maximum_resolution=row.maximum_resolution,
+        maximum_video_duration_sec=row.maximum_video_duration_sec,
+        download_status=row.download_status,
+        validation_status=row.validation_status,
+        availability_status=row.availability_status,
         last_health_check_at=row.last_health_check_at,
         updated_at=row.updated_at,
     )
@@ -156,6 +187,13 @@ class ModelRegistryService:
                 existing.experimental_local = entry.experimental_local
                 existing.inference_config = dict(entry.inference_config)
                 continue
+            is_dev_ready = (
+                self.settings.environment in ("development", "test")
+                and entry.status == "available"
+            )
+            dl_status = "downloaded" if is_dev_ready else "not_downloaded"
+            val_status = "validated" if is_dev_ready else "unvalidated"
+            avail_status = "available" if is_dev_ready else "catalogued"
             row = ModelRecordORM(
                 id=entry.id,
                 name=entry.name,
@@ -173,7 +211,7 @@ class ModelRegistryService:
                 residency_policy=entry.residency_policy,
                 # Configured != available until runtime probe verifies it
                 status="configured",
-                enabled=True,
+                enabled=is_dev_ready,
                 runtime_available=False,
                 is_active=False,
                 health_status="unknown",
@@ -182,6 +220,9 @@ class ModelRegistryService:
                 max_concurrency=entry.max_concurrency,
                 experimental_local=entry.experimental_local,
                 inference_config=dict(entry.inference_config),
+                download_status=dl_status,
+                validation_status=val_status,
+                availability_status=avail_status,
             )
             db.add(row)
             inserted += 1
@@ -202,9 +243,17 @@ class ModelRegistryService:
             stmt = stmt.where(ModelRecordORM.enabled.is_(True))
         if routable_only:
             stmt = stmt.where(
+                ModelRecordORM.download_status == "downloaded",
+                ModelRecordORM.validation_status == "validated",
+                ModelRecordORM.availability_status == "available",
                 ModelRecordORM.runtime_available.is_(True),
                 ModelRecordORM.health_status == "healthy",
+                ModelRecordORM.status != "disabled",
+                ModelRecordORM.endpoint != "",
+                ModelRecordORM.max_concurrency >= 1,
             )
+            rows = list((await db.scalars(stmt)).all())
+            return [r for r in rows if is_model_governance_routable(r)]
         return list((await db.scalars(stmt)).all())
 
     async def get_model(self, db: AsyncSession, model_id: str) -> ModelRecordORM:
@@ -251,6 +300,20 @@ class ModelRegistryService:
             max_concurrency=payload.max_concurrency,
             experimental_local=payload.experimental_local,
             inference_config=dict(payload.inference_config),
+            model_family=payload.model_family,
+            revision=payload.revision,
+            source_url=payload.source_url,
+            license=payload.license,
+            parameter_count=payload.parameter_count,
+            precision=payload.precision,
+            engine_version=payload.engine_version,
+            minimum_vram_gb=payload.minimum_vram_gb,
+            supported_profiles=list(payload.supported_profiles),
+            maximum_resolution=payload.maximum_resolution,
+            maximum_video_duration_sec=payload.maximum_video_duration_sec,
+            download_status=payload.download_status,
+            validation_status=payload.validation_status,
+            availability_status=payload.availability_status,
         )
         db.add(row)
         await db.flush()
@@ -279,31 +342,50 @@ class ModelRegistryService:
             row.modalities = data["modalities"]
         if "gpu_assignment" in data and data["gpu_assignment"] is not None:
             row.gpu_assignment = data["gpu_assignment"]
+        if "context_window" in data:
+            row.context_window = data["context_window"]
 
         for field in (
             "name",
             "description",
-            "endpoint",
             "capabilities",
             "estimated_vram_gb",
             "quantization",
             "residency_policy",
             "priority",
-            "context_window",
             "max_concurrency",
             "enabled",
             "inference_config",
+            "model_family",
+            "revision",
+            "source_url",
+            "license",
+            "parameter_count",
+            "precision",
+            "engine_version",
+            "minimum_vram_gb",
+            "supported_profiles",
+            "maximum_resolution",
+            "maximum_video_duration_sec",
+            "download_status",
+            "validation_status",
+            "availability_status",
         ):
             if field in data and data[field] is not None:
                 setattr(row, field, data[field])
 
+        if "endpoint" in data and data["endpoint"] is not None:
+            row.endpoint = data["endpoint"].strip()
+
         if "enabled" in data:
             if not row.enabled:
                 row.status = "disabled"
-            elif row.runtime_available:
+            elif is_model_governance_routable(row):
                 row.status = "available"
             else:
                 row.status = "configured"
+        if row.availability_status == "disabled":
+            row.status = "disabled"
         await db.flush()
         return row
 
@@ -318,6 +400,7 @@ class ModelRegistryService:
             return "deleted"
         row.enabled = False
         row.status = "disabled"
+        row.availability_status = "disabled"
         await db.flush()
         return "disabled"
 
@@ -380,12 +463,13 @@ class ModelRegistryService:
             else:
                 row.status = "unavailable"
 
-            # Sync runtime metadata when available (Ollama /api/show, vLLM /v1/models)
+            # Sync runtime metadata when available (Ollama /api/show, vLLM /v1/models).
+            # Never auto-promote download_status, validation_status, or availability_status.
             if in_runtime and row.runtime in ("ollama", "vllm"):
                 try:
                     adapter = self.adapter_manager.get_adapter(row.runtime, row.endpoint)
                     info = await adapter.get_model_info(row.runtime_model_id)
-                    if info.context_window:
+                    if info.context_window and row.context_window is not None:
                         row.context_window = min(row.context_window, info.context_window)
                     if info.quantization:
                         row.quantization = info.quantization
@@ -445,7 +529,9 @@ class ModelRegistryService:
         required_capabilities: list[str],
         required_input_modalities: list[str],
     ) -> None:
-        flags = ModelCapabilities.from_list(list(row.capabilities or []))
+        raw_caps = list(row.capabilities or [])
+        flags = ModelCapabilities.from_list(raw_caps)
+        lowered_caps = {str(c).strip().lower() for c in raw_caps if c}
         input_mods = {
             m.strip().lower() for m in (row.modalities or {}).get("input", []) if m
         }
@@ -468,7 +554,13 @@ class ModelRegistryService:
             "code": flags.code,
         }
         missing_caps = [
-            c for c in required_capabilities if not cap_map.get(c.strip().lower(), False)
+            c
+            for c in required_capabilities
+            if not (
+                cap_map[c.strip().lower()]
+                if c.strip().lower() in cap_map
+                else c.strip().lower() in lowered_caps
+            )
         ]
 
         if missing_mods or missing_caps:
@@ -479,6 +571,182 @@ class ModelRegistryService:
                 missing_modalities=missing_mods,
             )
 
+    def evaluate_eligibility(
+        self,
+        row: ModelRecordORM,
+        *,
+        required_capabilities: list[str] | None = None,
+        required_input_modalities: list[str] | None = None,
+        required_output_modalities: list[str] | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[bool, list[str]]:
+        """Verify governance, runtime, resource, restriction, and capability eligibility."""
+        reasons: list[str] = []
+
+        if not row.enabled or row.status == "disabled":
+            reasons.append("model is disabled")
+        if row.download_status != "downloaded":
+            reasons.append(f"download_status={row.download_status!r} != 'downloaded'")
+        if row.validation_status != "validated":
+            reasons.append(f"validation_status={row.validation_status!r} != 'validated'")
+        if row.availability_status != "available":
+            reasons.append(f"availability_status={row.availability_status!r} != 'available'")
+        if not row.runtime_available or row.health_status != "healthy":
+            reasons.append(
+                f"runtime_available={row.runtime_available}, health_status={row.health_status!r}"
+            )
+
+        if not self.adapter_manager.supports_runtime(row.runtime):
+            reasons.append(f"unsupported runtime {row.runtime!r} in active adapter manager")
+        if not (row.endpoint or "").strip():
+            reasons.append("missing runtime endpoint")
+
+        cfg = dict(row.inference_config or {})
+        if bool(cfg.get("execution_restricted", False)) or bool(cfg.get("restricted_reason")):
+            reasons.append(str(cfg.get("restricted_reason") or "execution_restricted"))
+
+        try:
+            gpu = GPUAssignment.model_validate(row.gpu_assignment)
+        except Exception as exc:
+            reasons.append(f"invalid gpu_assignment: {exc}")
+            gpu = None
+
+        if gpu is not None:
+            gpu_budget = gpu.max_vram_gb * gpu.tensor_parallel_size
+            if row.estimated_vram_gb > gpu_budget:
+                reasons.append(
+                    f"estimated_vram_gb={row.estimated_vram_gb} exceeds GPU budget={gpu_budget}"
+                )
+            if row.minimum_vram_gb is not None and row.minimum_vram_gb > gpu_budget:
+                reasons.append(
+                    f"minimum_vram_gb={row.minimum_vram_gb} exceeds GPU budget={gpu_budget}"
+                )
+            if self.settings.environment in ("development", "test"):
+                if row.estimated_vram_gb > self.settings.local_gpu_max_vram_gb:
+                    reasons.append(
+                        f"estimated_vram_gb={row.estimated_vram_gb} exceeds "
+                        f"local_gpu_max_vram_gb={self.settings.local_gpu_max_vram_gb}"
+                    )
+                if gpu.tensor_parallel_size != 1:
+                    reasons.append("multi-GPU tensor parallelism disallowed in dev/test")
+                if row.runtime_model_id.strip() == "gemma4:12b":
+                    reasons.append("gemma4:12b is excluded from local dev residency")
+            elif self.settings.environment == "production":
+                if (row.estimated_vram_gb / gpu.tensor_parallel_size) > 141.0:
+                    reasons.append("per-GPU VRAM requirement exceeds 141.0 GB H200 limit")
+                if gpu.tensor_parallel_size > 1 and not gpu.nvlink_required:
+                    reasons.append("TP>1 requires nvlink_required=True")
+
+        if row.max_concurrency < 1:
+            reasons.append(f"invalid max_concurrency={row.max_concurrency}")
+
+        if (
+            max_tokens is not None
+            and row.context_window is not None
+            and max_tokens > row.context_window
+        ):
+            reasons.append(
+                f"max_tokens={max_tokens} exceeds context_window={row.context_window}"
+            )
+
+        if required_output_modalities:
+            out_mods = {
+                m.strip().lower() for m in (row.modalities or {}).get("output", []) if m
+            }
+            missing_out = [
+                m for m in required_output_modalities if m.strip().lower() not in out_mods
+            ]
+            if missing_out:
+                reasons.append(f"missing output modalities={missing_out}")
+
+        if required_capabilities is not None or required_input_modalities is not None:
+            try:
+                self.validate_capabilities(
+                    row,
+                    required_capabilities=required_capabilities or [],
+                    required_input_modalities=required_input_modalities or [],
+                )
+            except CapabilityMismatchError as exc:
+                reasons.append(str(exc))
+
+        return len(reasons) == 0, reasons
+
+    async def assert_execution_eligible(
+        self,
+        db: AsyncSession,
+        model_id: str,
+        *,
+        required_capabilities: list[str] | None = None,
+        required_input_modalities: list[str] | None = None,
+        required_output_modalities: list[str] | None = None,
+        max_tokens: int | None = None,
+    ) -> ModelRecordORM:
+        """Re-verify fresh DB governance, runtime, capabilities, and resources right before run."""
+        row = await db.get(ModelRecordORM, model_id, populate_existing=True)
+        if not row:
+            raise ModelNotFoundError(f"Model '{model_id}' is not registered")
+
+        if not row.enabled or row.status == "disabled" or row.availability_status == "disabled":
+            raise ModelDisabledError(
+                f"Model '{row.id}' is disabled or unavailable for execution "
+                f"(enabled={row.enabled}, status={row.status}, "
+                f"availability_status={row.availability_status})"
+            )
+
+        base_eligible, base_reasons = self.evaluate_eligibility(
+            row,
+            required_capabilities=None,
+            required_input_modalities=None,
+            required_output_modalities=None,
+            max_tokens=None,
+        )
+        if not base_eligible:
+            raise RuntimeUnavailableError(
+                f"Model '{row.id}' is not eligible for execution: {'; '.join(base_reasons)}"
+            )
+
+        self.validate_capabilities(
+            row,
+            required_capabilities=required_capabilities or [],
+            required_input_modalities=required_input_modalities or [],
+        )
+        if (
+            max_tokens is not None
+            and row.context_window is not None
+            and max_tokens > row.context_window
+        ):
+            raise InvalidInferenceRequestError(
+                f"max_tokens={max_tokens} exceeds model '{row.id}' "
+                f"context_window={row.context_window}"
+            )
+
+        if required_output_modalities:
+            output_mods = {
+                m.strip().lower() for m in (row.modalities or {}).get("output", []) if m
+            }
+            missing_output_mods = [
+                m for m in required_output_modalities if m.strip().lower() not in output_mods
+            ]
+            if missing_output_mods:
+                raise CapabilityMismatchError(
+                    f"Model '{row.id}' lacks required output modalities={missing_output_mods}",
+                    missing_capabilities=[],
+                    missing_modalities=missing_output_mods,
+                )
+
+        eligible, reasons = self.evaluate_eligibility(
+            row,
+            required_capabilities=required_capabilities,
+            required_input_modalities=required_input_modalities,
+            required_output_modalities=required_output_modalities,
+            max_tokens=max_tokens,
+        )
+        if not eligible:
+            raise RuntimeUnavailableError(
+                f"Model '{row.id}' is not eligible for execution: {'; '.join(reasons)}"
+            )
+        return row
+
     async def resolve_model(
         self,
         db: AsyncSession,
@@ -486,38 +754,43 @@ class ModelRegistryService:
         requested_model: str,
         required_capabilities: list[str],
         required_input_modalities: list[str],
+        max_tokens: int | None = None,
     ) -> ModelRecordORM:
         if requested_model.strip().lower() == "nira-auto":
             candidates = await self.list_models(db, routable_only=True)
             for candidate in candidates:
-                try:
-                    self.validate_capabilities(
-                        candidate,
-                        required_capabilities=required_capabilities,
-                        required_input_modalities=required_input_modalities,
-                    )
+                eligible, _ = self.evaluate_eligibility(
+                    candidate,
+                    required_capabilities=required_capabilities,
+                    required_input_modalities=required_input_modalities,
+                    max_tokens=max_tokens,
+                )
+                if eligible:
                     return candidate
-                except CapabilityMismatchError:
-                    continue
             raise RuntimeUnavailableError(
-                "No healthy, enabled model satisfies required capabilities "
+                "No downloaded, validated, healthy, enabled model satisfies required capabilities "
                 f"{required_capabilities} and modalities {required_input_modalities}"
             )
 
         row = await self.get_model(db, requested_model)
-        if not row.enabled:
+        if not row.enabled or row.status == "disabled" or row.availability_status == "disabled":
             raise ModelDisabledError(f"Model '{row.id}' is disabled in Model Registry")
-        if not row.runtime_available or row.health_status != "healthy":
-            # Probe on-demand once before rejecting in case runtime started after boot
+
+        # Only probe runtime if governance prerequisites (downloaded/validated/available) pass
+        if (
+            row.download_status == "downloaded"
+            and row.validation_status == "validated"
+            and row.availability_status == "available"
+            and (not row.runtime_available or row.health_status != "healthy")
+            and self.adapter_manager.supports_runtime(row.runtime)
+            and bool((row.endpoint or "").strip())
+        ):
             await self.check_health(db)
-            row = await self.get_model(db, requested_model)
-            if not row.runtime_available or row.health_status != "healthy":
-                raise RuntimeUnavailableError(
-                    f"Model '{row.id}' ({row.runtime}) is currently unavailable"
-                )
-        self.validate_capabilities(
-            row,
+
+        return await self.assert_execution_eligible(
+            db,
+            row.id,
             required_capabilities=required_capabilities,
             required_input_modalities=required_input_modalities,
+            max_tokens=max_tokens,
         )
-        return row

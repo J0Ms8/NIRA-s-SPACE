@@ -54,6 +54,11 @@ async def _setup_registry(tmp_path: Path, handler):
                 gpu_assignment=GPUAssignment(
                     device_ids=[0], tensor_parallel_size=1, nvlink_required=False, max_vram_gb=8.0
                 ),
+                context_window=4096,
+                enabled=True,
+                download_status="downloaded",
+                validation_status="validated",
+                availability_status="available",
             ),
         )
         await registry.check_health(db)

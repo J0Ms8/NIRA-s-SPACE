@@ -26,7 +26,7 @@ from app.core.decision.taxonomy import (
     detect_input_language,
     sanitize_decision_text,
 )
-from app.core.registry.service import ModelRegistryService
+from app.core.registry.service import ModelRegistryService, is_model_governance_routable
 from app.core.router.classifier import (
     DeterministicClassifier,
     LLMClassifier,
@@ -65,12 +65,12 @@ def _to_candidate_info(row: ModelRecordORM) -> CandidateModelInfo:
         capabilities=list(row.capabilities or []),
         input_modalities=in_mods,
         estimated_vram_gb=float(row.estimated_vram_gb),
-        context_window=int(row.context_window),
+        context_window=row.context_window,
         priority=int(row.priority),
         enabled=bool(row.enabled),
         runtime_available=bool(row.runtime_available),
         health_status=str(row.health_status),
-        routable=bool(row.enabled and row.runtime_available and row.health_status == "healthy"),
+        routable=is_model_governance_routable(row),
     )
 
 
