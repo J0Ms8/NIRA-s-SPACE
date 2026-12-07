@@ -57,10 +57,10 @@ hf_cache/
 models_cache/
 
 # Local runtime data & artifacts
-data/
-storage/
-tmp/
-logs/
+/data/
+/storage/
+/tmp/
+/logs/
 *.log
 
 # OS & IDE

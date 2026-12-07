@@ -40,6 +40,11 @@
 - **Solución:** Se creó `_bootstrap_admin_isolated()` con su propio `create_engine_and_sessionmaker(database_url)` y `await engine.dispose()` fuera de `TestClient`, además de ejecutar `_minio_roundtrip()` con `MinIOObjectStore` dedicado.
 - **Después (verificado contra contenedores reales):** `test_phase1_infrastructure.py::test_live_docker_postgres_redis_minio_and_alembic` **PASSED**.
 
+### Hallazgo adicional de empaquetado Git (`.gitignore`)
+- **Archivos afectados:** [.gitignore](file:///c:/Users/JoshuaO/Desktop/NIRA%20SPACE/.gitignore#L59-L64) y el paquete completo [backend/app/storage/](file:///c:/Users/JoshuaO/Desktop/NIRA%20SPACE/backend/app/storage/__init__.py) (`__init__.py`, [db.py](file:///c:/Users/JoshuaO/Desktop/NIRA%20SPACE/backend/app/storage/db.py), `models.py`, `object_store.py`, `redis_client.py`).
+- **Antes:** La regla sin anclar `storage/` en `.gitignore` excluía silenciosamente de Git todo el directorio `backend/app/storage/` (incluida la corrección de `db.py` del Hallazgo #2), lo que habría provocado `ModuleNotFoundError: No module named 'app.storage'` al clonar la rama en el servidor H200.
+- **Solución:** Se anclaron al root del repositorio las carpetas locales de runtime (`/data/`, `/storage/`, `/tmp/`, `/logs/`), manteniendo ignorados los artefactos locales y permitiendo versionar los 5 archivos fuente de `backend/app/storage/` en `migration/pre-h200`.
+
 ---
 
 ## 2. Nuevo Archivo de Pruebas de Gate Live
