@@ -1,0 +1,132 @@
+# ==============================================================================
+# NIRA SPACE — DEVELOPMENT Infrastructure (Laptop)
+# Security:
+#   - postgres, redis, and minio live on `nira-internal` (internal: true) for
+#     inter-container traffic with zero outbound internet route
+#   - `nira-dev-loopback` is DEV-ONLY (omitted in production) so Docker publishes
+#     strictly loopback 127.0.0.1 host ports for local alembic/pytest/dev tools
+#   - Ollama runs natively on host to use RTX 5050 CUDA directly without model duplication
+# ==============================================================================
+
+name: nira-space-dev
+
+networks:
+  nira-internal:
+    driver: bridge
+    internal: true
+  nira-dev-loopback:
+    driver: bridge
+  nira-edge:
+    driver: bridge
+
+volumes:
+  nira_pg_data:
+  nira_redis_data:
+  nira_minio_data:
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: nira-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nira_space}
+      POSTGRES_USER: ${POSTGRES_USER:-nira}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nira_dev_postgres}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - nira_pg_data:/var/lib/postgresql/data
+    networks:
+      - nira-internal
+      - nira-dev-loopback
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nira} -d ${POSTGRES_DB:-nira_space}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: nira-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:-nira_dev_redis}"]
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - nira_redis_data:/data
+    networks:
+      - nira-internal
+      - nira-dev-loopback
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-nira_dev_redis} ping | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: nira-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-nira_dev_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-nira_dev_minio_secret}
+    ports:
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - nira_minio_data:/data
+    networks:
+      - nira-internal
+      - nira-dev-loopback
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: nira-backend
+    restart: unless-stopped
+    env_file:
+      - ../.env.development
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nira}:${POSTGRES_PASSWORD:-nira_dev_postgres}@postgres:5432/${POSTGRES_DB:-nira_space}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-nira_dev_redis}@redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    networks:
+      - nira-internal
+      - nira-edge
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    container_name: nira-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks:
+      - nira-edge
+    depends_on:
+      - backend

@@ -1,0 +1,38 @@
+from collections.abc import Callable
+
+from app.inference.base import InferenceAdapter
+from app.inference.errors import InferenceError
+from app.inference.ollama_adapter import OllamaAdapter
+from app.inference.vllm_adapter import VLLMAdapter
+
+AdapterFactoryFn = Callable[[str], InferenceAdapter]
+
+
+class AdapterManager:
+    """Manages reusable InferenceAdapter instances keyed by (runtime, endpoint)."""
+
+    def __init__(self) -> None:
+        self._factories: dict[str, AdapterFactoryFn] = {
+            "ollama": lambda endpoint: OllamaAdapter(endpoint=endpoint),
+            "vllm": lambda endpoint: VLLMAdapter(endpoint=endpoint),
+        }
+        self._instances: dict[tuple[str, str], InferenceAdapter] = {}
+
+    def register(self, runtime: str, factory_fn: AdapterFactoryFn) -> None:
+        self._factories[runtime.strip().lower()] = factory_fn
+
+    def get_adapter(self, runtime: str, endpoint: str) -> InferenceAdapter:
+        key_runtime = runtime.strip().lower()
+        key_endpoint = endpoint.strip().rstrip("/")
+        cache_key = (key_runtime, key_endpoint)
+        if cache_key not in self._instances:
+            factory = self._factories.get(key_runtime)
+            if factory is None:
+                raise InferenceError(f"Unsupported inference runtime: {runtime!r}")
+            self._instances[cache_key] = factory(key_endpoint)
+        return self._instances[cache_key]
+
+    async def close_all(self) -> None:
+        for adapter in self._instances.values():
+            await adapter.close()
+        self._instances.clear()

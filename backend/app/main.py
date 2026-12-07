@@ -1,0 +1,123 @@
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.config.settings import Settings, get_settings
+from app.core.inference_service import CoreInferenceService
+from app.core.registry.service import ModelRegistryService
+from app.core.router.service import NiraRouterService
+from app.gateway.middleware.rate_limit import RateLimiter
+from app.gateway.middleware.request_context import RequestContextMiddleware
+from app.gateway.routes.auth import router as auth_router
+from app.gateway.routes.chat import router as chat_router
+from app.gateway.routes.models import router as models_router
+from app.gateway.routes.router import router as router_api_router
+from app.gateway.routes.system import router as system_router
+from app.inference.factory import AdapterManager
+from app.observability.logging import configure_logging
+from app.storage.db import create_engine_and_sessionmaker
+from app.storage.object_store import (
+    LocalFilesystemObjectStore,
+    MinIOObjectStore,
+    ObjectStore,
+)
+from app.storage.redis_client import RedisWrapper
+
+
+def _build_object_store(settings: Settings) -> ObjectStore:
+    if settings.object_store_backend == "local":
+        return LocalFilesystemObjectStore(Path(settings.local_storage_path))
+    return MinIOObjectStore(
+        endpoint=settings.minio_endpoint,
+        access_key=settings.minio_root_user,
+        secret_key=settings.minio_root_password,
+        bucket=settings.minio_bucket,
+        secure=settings.minio_secure,
+    )
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    cfg = settings or get_settings()
+    configure_logging(cfg.log_level)
+
+    engine, session_factory = create_engine_and_sessionmaker(cfg.database_url)
+    redis_wrapper = RedisWrapper(cfg.redis_url)
+    object_store = _build_object_store(cfg)
+    rate_limiter = RateLimiter(backend=cfg.rate_limit_backend)
+    adapter_manager = AdapterManager()
+    model_registry = ModelRegistryService(adapter_manager=adapter_manager, settings=cfg)
+    nira_router = NiraRouterService(
+        registry=model_registry,
+        adapter_manager=adapter_manager,
+        settings=cfg,
+    )
+    core_inference = CoreInferenceService(
+        registry=model_registry,
+        adapter_manager=adapter_manager,
+        router=nira_router,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        try:
+            async with session_factory() as db:
+                await model_registry.seed_from_active_profile(db)
+                await db.commit()
+        except Exception as exc:
+            logging.getLogger("nira.startup").warning(
+                "Skipping model profile seed on startup: %s", exc
+            )
+        try:
+            await nira_router.warmup()
+        except Exception as exc:
+            logging.getLogger("nira.startup").warning(
+                "Decision Engine warmup failed (fallback active): %s", exc
+            )
+        yield
+        await app.state.nira_router.close()
+        await app.state.adapter_manager.close_all()
+        await app.state.redis_wrapper.close()
+        await app.state.engine.dispose()
+
+    app = FastAPI(
+        title=cfg.app_name,
+        version=cfg.app_version,
+        description="Multimodal Multi-Model AI Hub & Intelligent Inference Platform",
+        openapi_url="/api/v1/openapi.json",
+        docs_url="/docs",
+        lifespan=lifespan,
+    )
+
+    app.state.settings = cfg
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+    app.state.redis_wrapper = redis_wrapper
+    app.state.object_store = object_store
+    app.state.rate_limiter = rate_limiter
+    app.state.adapter_manager = adapter_manager
+    app.state.model_registry = model_registry
+    app.state.nira_router = nira_router
+    app.state.core_inference = core_inference
+
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(system_router)
+    app.include_router(auth_router)
+    app.include_router(models_router)
+    app.include_router(router_api_router)
+    app.include_router(chat_router)
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,342 @@
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config.settings import Settings
+from app.gateway.auth.dependencies import AuthActor, get_db, get_settings_dep
+from app.gateway.auth.schemas import (
+    ApiKeyCreatedResponse,
+    ApiKeySummaryResponse,
+    CreateApiKeyRequest,
+    LoginRequest,
+    RefreshRequest,
+    RegisterRequest,
+    TokenResponse,
+    UserMeResponse,
+)
+from app.gateway.auth.security import (
+    create_access_token,
+    create_refresh_token,
+    decode_token,
+    generate_api_key,
+    hash_password,
+    sha256_hex,
+    verify_password,
+)
+from app.gateway.middleware.rate_limit import enforce_rate_limit
+from app.observability.audit import write_audit_log
+from app.storage.models import ApiKey, Session, User
+
+router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+
+
+def _client_ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
+async def _issue_session_tokens(
+    *,
+    db: AsyncSession,
+    user: User,
+    request: Request,
+    settings: Settings,
+) -> TokenResponse:
+    session_id = uuid.uuid4()
+    access_token, expires_in = create_access_token(
+        user_id=str(user.id), role=user.role, settings=settings
+    )
+    refresh_token, refresh_exp = create_refresh_token(
+        user_id=str(user.id), session_id=str(session_id), settings=settings
+    )
+    session = Session(
+        id=session_id,
+        user_id=user.id,
+        refresh_token_hash=sha256_hex(refresh_token),
+        ip_address=_client_ip(request),
+        user_agent=request.headers.get("User-Agent"),
+        expires_at=refresh_exp,
+    )
+    db.add(session)
+    await db.flush()
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_in=expires_in,
+        user_id=user.id,
+        email=user.email,
+        role=user.role,
+    )
+
+
+@router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
+async def register(
+    payload: RegisterRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+) -> TokenResponse:
+    normalized_email = payload.email.strip().lower()
+    existing = await db.scalar(select(User).where(User.email == normalized_email))
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Email already registered"
+        )
+
+    user_count = await db.scalar(select(func.count()).select_from(User))
+    assigned_role = "admin" if (user_count or 0) == 0 else "user"
+
+    user = User(
+        email=normalized_email,
+        password_hash=hash_password(payload.password),
+        role=assigned_role,
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="auth.register",
+        resource_type="user",
+        resource_id=str(user.id),
+        status="success",
+        user_id=user.id,
+        ip_address=_client_ip(request),
+        details={"role": assigned_role},
+    )
+    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+
+
+@router.post("/login", response_model=TokenResponse)
+async def login(
+    payload: LoginRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+) -> TokenResponse:
+    normalized_email = payload.email.strip().lower()
+    user = await db.scalar(select(User).where(User.email == normalized_email))
+    if not user or not verify_password(payload.password, user.password_hash):
+        await write_audit_log(
+            db,
+            action="auth.login",
+            resource_type="user",
+            resource_id=normalized_email,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "invalid_credentials"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password"
+        )
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="User account disabled"
+        )
+
+    await write_audit_log(
+        db,
+        action="auth.login",
+        resource_type="user",
+        resource_id=str(user.id),
+        status="success",
+        user_id=user.id,
+        ip_address=_client_ip(request),
+    )
+    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh_session(
+    payload: RefreshRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+) -> TokenResponse:
+    try:
+        claims = decode_token(payload.refresh_token, settings)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token"
+        ) from exc
+
+    if claims.get("type") != "refresh":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type"
+        )
+
+    token_hash = sha256_hex(payload.refresh_token)
+    session = await db.scalar(select(Session).where(Session.refresh_token_hash == token_hash))
+    now = datetime.now(UTC)
+    if not session or session.revoked_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
+        )
+    exp = session.expires_at
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=UTC)
+    if exp <= now:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session expired"
+        )
+
+    user = await db.get(User, session.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive or missing"
+        )
+
+    # Rotate refresh session
+    session.revoked_at = now
+    return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def logout(
+    payload: RefreshRequest,
+    request: Request,
+    actor: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    token_hash = sha256_hex(payload.refresh_token)
+    session = await db.scalar(
+        select(Session).where(
+            Session.refresh_token_hash == token_hash,
+            Session.user_id == actor.user_id,
+        )
+    )
+    if session and session.revoked_at is None:
+        session.revoked_at = datetime.now(UTC)
+    await write_audit_log(
+        db,
+        action="auth.logout",
+        resource_type="session",
+        resource_id=str(session.id) if session else None,
+        status="success",
+        user_id=actor.user_id,
+        ip_address=_client_ip(request),
+    )
+
+
+@router.get("/me", response_model=UserMeResponse)
+async def me(
+    actor: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+) -> UserMeResponse:
+    user = await db.get(User, actor.user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    return UserMeResponse(
+        id=user.id,
+        email=user.email,
+        role=user.role,
+        is_active=user.is_active,
+        auth_type=actor.auth_type,
+        created_at=user.created_at,
+    )
+
+
+@router.post(
+    "/api-keys", response_model=ApiKeyCreatedResponse, status_code=status.HTTP_201_CREATED
+)
+async def create_api_key(
+    payload: CreateApiKeyRequest,
+    request: Request,
+    actor: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+) -> ApiKeyCreatedResponse:
+    plaintext, prefix, key_hash = generate_api_key()
+    expires_at = (
+        datetime.now(UTC) + timedelta(days=payload.expires_in_days)
+        if payload.expires_in_days
+        else None
+    )
+    api_key = ApiKey(
+        user_id=actor.user_id,
+        name=payload.name.strip(),
+        key_prefix=prefix,
+        key_hash=key_hash,
+        scopes=payload.scopes,
+        rate_limit_rpm=payload.rate_limit_rpm,
+        expires_at=expires_at,
+    )
+    db.add(api_key)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="auth.api_key.create",
+        resource_type="api_key",
+        resource_id=str(api_key.id),
+        status="success",
+        user_id=actor.user_id,
+        ip_address=_client_ip(request),
+        details={"prefix": prefix, "scopes": payload.scopes},
+    )
+    return ApiKeyCreatedResponse(
+        id=api_key.id,
+        name=api_key.name,
+        key_prefix=api_key.key_prefix,
+        api_key=plaintext,
+        scopes=api_key.scopes,
+        rate_limit_rpm=api_key.rate_limit_rpm,
+        expires_at=api_key.expires_at,
+        created_at=api_key.created_at,
+    )
+
+
+@router.get("/api-keys", response_model=list[ApiKeySummaryResponse])
+async def list_api_keys(
+    actor: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+) -> list[ApiKeySummaryResponse]:
+    stmt = (
+        select(ApiKey)
+        .where(ApiKey.user_id == actor.user_id)
+        .order_by(ApiKey.created_at.desc())
+    )
+    rows = (await db.scalars(stmt)).all()
+    return [
+        ApiKeySummaryResponse(
+            id=row.id,
+            name=row.name,
+            key_prefix=row.key_prefix,
+            scopes=list(row.scopes),
+            rate_limit_rpm=row.rate_limit_rpm,
+            expires_at=row.expires_at,
+            revoked_at=row.revoked_at,
+            last_used_at=row.last_used_at,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
+@router.delete("/api-keys/{key_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_api_key(
+    key_id: uuid.UUID,
+    request: Request,
+    actor: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    api_key = await db.scalar(
+        select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == actor.user_id)
+    )
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="API key not found"
+        )
+    if api_key.revoked_at is None:
+        api_key.revoked_at = datetime.now(UTC)
+    await write_audit_log(
+        db,
+        action="auth.api_key.revoke",
+        resource_type="api_key",
+        resource_id=str(api_key.id),
+        status="success",
+        user_id=actor.user_id,
+        ip_address=_client_ip(request),
+    )

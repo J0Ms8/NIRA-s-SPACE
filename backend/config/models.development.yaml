@@ -1,0 +1,284 @@
+# ==============================================================================
+# NIRA SPACE — Development Model Profiles (Laptop: RTX 5050 Laptop GPU 8151 MiB)
+# Strict hardware rules:
+#   - max_vram_gb = 8.0 (~7.5 GB usable under Windows WDDM)
+#   - max_concurrent_medium_models_on_gpu = 1
+#   - gemma4:12b (7.04 GB weights) is EXPLICITLY EXCLUDED from dev residency
+#   - Local 7B/8B NIRA Prime runs are tagged experimental_local: true
+# ==============================================================================
+
+environment: development
+hardware_constraints:
+  gpu_name: "NVIDIA GeForce RTX 5050 Laptop GPU"
+  max_vram_gb: 8.0
+  usable_vram_gb: 7.5
+  max_concurrent_medium_models_on_gpu: 1
+  excluded_local_models:
+    - id: "gemma4:12b"
+      reason: "7.04 GB weights + KV cache + WDDM overhead exceeds 7.5 GB usable VRAM"
+
+profiles:
+  dev-minimal:
+    description: "Tiny quantized models for fast router, scheduler, and concurrency testing"
+    models:
+      - id: "nira-general"
+        name: "NIRA General (Minimal)"
+        description: "Fast tiny model for smoke, router, and scheduler concurrency tests"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "qwen2.5:0.5b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "json_mode"]
+        estimated_size_gb: 0.37
+        estimated_vram_gb: 0.9
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 40
+        context_window: 4096
+        max_concurrency: 4
+        experimental_local: false
+        inference_config:
+          temperature: 0.3
+          kv_cache_gb_per_seq: 0.15
+
+      - id: "nira-prime"
+        name: "NIRA Prime (Experimental Tiny)"
+        description: "Minimal local placeholder for bounded agent-loop mechanics testing"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "granite4:350m"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "tool_calling", "agent"]
+        estimated_size_gb: 0.66
+        estimated_vram_gb: 1.2
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 90
+        context_window: 4096
+        max_concurrency: 2
+        experimental_local: true
+        inference_config:
+          temperature: 0.2
+          kv_cache_gb_per_seq: 0.2
+
+      - id: "nira-embed"
+        name: "NIRA Embed"
+        description: "Local embedding model for document chunks and pgvector retrieval"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "mxbai-embed-large:latest"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["embedding"]
+        capabilities: ["embedding"]
+        estimated_size_gb: 0.62
+        estimated_vram_gb: 1.0
+        quantization: "F16"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "cpu_fallback"
+        status: "available"
+        priority: 30
+        context_window: 512
+        max_concurrency: 4
+        experimental_local: false
+        inference_config:
+          kv_cache_gb_per_seq: 0.05
+
+  dev-standard:
+    description: "Single medium model resident on RTX 5050 at a time + light embedding"
+    models:
+      - id: "nira-general"
+        name: "NIRA General"
+        description: "General conversation and instruction following (cached local)"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "granite4:7b-a1b-h"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "tool_calling"]
+        estimated_size_gb: 3.94
+        estimated_vram_gb: 5.2
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 60
+        context_window: 8192
+        max_concurrency: 1
+        experimental_local: false
+        inference_config:
+          temperature: 0.4
+          kv_cache_gb_per_seq: 0.5
+
+      - id: "nira-prime"
+        name: "NIRA Prime (Experimental Local)"
+        description: "Local 8B validation of tool calling & planning — NOT representative of production H200 NIRA Prime"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "llama3.1:8b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "tool_calling", "agent"]
+        estimated_size_gb: 4.58
+        estimated_vram_gb: 6.0
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 95
+        context_window: 8192
+        max_concurrency: 1
+        experimental_local: true
+        inference_config:
+          temperature: 0.2
+          kv_cache_gb_per_seq: 0.6
+
+      - id: "nira-reasoning"
+        name: "NIRA Reasoning"
+        description: "Local mathematical & structured reasoning model"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "deepseek-r1:7b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "reasoning", "math"]
+        estimated_size_gb: 4.36
+        estimated_vram_gb: 5.8
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 75
+        context_window: 8192
+        max_concurrency: 1
+        experimental_local: false
+        inference_config:
+          temperature: 0.2
+          kv_cache_gb_per_seq: 0.55
+
+      - id: "nira-vision"
+        name: "NIRA Vision"
+        description: "Local multimodal vision-language model"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "llava:7b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text", "image"]
+          output: ["text"]
+        capabilities: ["text", "vision", "ocr", "streaming"]
+        estimated_size_gb: 4.41
+        estimated_vram_gb: 5.9
+        quantization: "Q4_0"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 70
+        context_window: 4096
+        max_concurrency: 1
+        experimental_local: false
+        inference_config:
+          temperature: 0.2
+          kv_cache_gb_per_seq: 0.5
+
+      - id: "nira-code"
+        name: "NIRA Code"
+        description: "Dedicated code specialist (optional pull; router falls back if not pulled)"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "qwen2.5-coder:3b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "code", "streaming"]
+        estimated_size_gb: 1.9
+        estimated_vram_gb: 3.1
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "resident_on_demand"
+        status: "unavailable"
+        priority: 80
+        context_window: 8192
+        max_concurrency: 1
+        experimental_local: false
+        inference_config:
+          temperature: 0.15
+          kv_cache_gb_per_seq: 0.35
+
+      - id: "nira-embed"
+        name: "NIRA Embed"
+        description: "Local embedding model"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "mxbai-embed-large:latest"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["embedding"]
+        capabilities: ["embedding"]
+        estimated_size_gb: 0.62
+        estimated_vram_gb: 1.0
+        quantization: "F16"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 8.0
+        residency_policy: "cpu_fallback"
+        status: "available"
+        priority: 30
+        context_window: 512
+        max_concurrency: 4
+        experimental_local: false
+        inference_config:
+          kv_cache_gb_per_seq: 0.05

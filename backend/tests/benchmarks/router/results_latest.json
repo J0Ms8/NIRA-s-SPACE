@@ -1,0 +1,567 @@
+{
+  "checkpoint": "convaiinnovations/laya-multilingual",
+  "revision": "e4e9ddf21a7b1903b7acffd8814ad4307bf63a67",
+  "laya_version": "0.5.12",
+  "device": "cpu",
+  "dev_dataset_size": 56,
+  "eval_dataset_size": 210,
+  "resources": {
+    "init_time_ms": 10230.88,
+    "ram_before_load_mb": 95.56,
+    "ram_after_load_mb": 1663.79,
+    "ram_delta_mb": 1568.23,
+    "cpu_count": 32,
+    "vram_before": [
+      {
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "vram_used_mib": 676,
+        "vram_total_mib": 8151
+      }
+    ],
+    "vram_after": [
+      {
+        "index": 0,
+        "name": "NVIDIA GeForce RTX 5050 Laptop GPU",
+        "vram_used_mib": 676,
+        "vram_total_mib": 8151
+      }
+    ],
+    "concurrent_8_requests_sec": 4.9,
+    "throughput_req_per_sec": 1.63
+  },
+  "dev_ab_english_vs_spanish_labels": {
+    "en": {
+      "system": "B_laya_en",
+      "count": 56,
+      "route_accuracy": 0.4286,
+      "intent_accuracy": 0.3214,
+      "macro_precision": 0.4489,
+      "macro_recall": 0.4092,
+      "macro_f1": 0.3496,
+      "ece": 0.4334,
+      "abstention_rate": 0.5357,
+      "fallback_rate": 0.0,
+      "compatible_selection_pct": 100.0,
+      "latency": {
+        "p50_ms": 971.272,
+        "p95_ms": 1063.063,
+        "mean_ms": 970.88
+      },
+      "register_route_accuracy": {
+        "conversational": 0.4348,
+        "technical": 0.4242
+      },
+      "route_confusion_matrix": {
+        "coding": {
+          "coding": 5
+        },
+        "general_chat": {
+          "general_chat": 6,
+          "coding": 8,
+          "web_research": 2,
+          "reasoning": 1,
+          "nira_prime": 1,
+          "system": 1
+        },
+        "multimodal": {
+          "coding": 5,
+          "nira_prime": 2,
+          "multimodal": 7,
+          "general_chat": 2
+        },
+        "nira_prime": {
+          "web_research": 1,
+          "coding": 3
+        },
+        "reasoning": {
+          "reasoning": 4,
+          "coding": 4,
+          "system": 1
+        },
+        "web_research": {
+          "web_research": 2,
+          "coding": 1
+        }
+      }
+    },
+    "es": {
+      "system": "B_laya_es",
+      "count": 56,
+      "route_accuracy": 0.3571,
+      "intent_accuracy": 0.2679,
+      "macro_precision": 0.4405,
+      "macro_recall": 0.3636,
+      "macro_f1": 0.3093,
+      "ece": 0.5355,
+      "abstention_rate": 0.6607,
+      "fallback_rate": 0.0,
+      "compatible_selection_pct": 100.0,
+      "latency": {
+        "p50_ms": 998.824,
+        "p95_ms": 1177.944,
+        "mean_ms": 1005.642
+      },
+      "register_route_accuracy": {
+        "conversational": 0.3478,
+        "technical": 0.3636
+      },
+      "route_confusion_matrix": {
+        "coding": {
+          "coding": 4,
+          "web_research": 1
+        },
+        "general_chat": {
+          "general_chat": 4,
+          "web_research": 4,
+          "system": 3,
+          "coding": 5,
+          "nira_prime": 2,
+          "reasoning": 1
+        },
+        "multimodal": {
+          "nira_prime": 4,
+          "coding": 3,
+          "multimodal": 5,
+          "system": 2,
+          "general_chat": 1,
+          "web_research": 1
+        },
+        "nira_prime": {
+          "coding": 3,
+          "web_research": 1
+        },
+        "reasoning": {
+          "reasoning": 5,
+          "coding": 1,
+          "web_research": 1,
+          "nira_prime": 2
+        },
+        "web_research": {
+          "web_research": 2,
+          "nira_prime": 1
+        }
+      }
+    },
+    "selected_best_criteria_lang": "en"
+  },
+  "eval_results": {
+    "A_deterministic": {
+      "system": "A_deterministic",
+      "count": 210,
+      "route_accuracy": 0.8762,
+      "intent_accuracy": 0.7762,
+      "macro_precision": 0.887,
+      "macro_recall": 0.8547,
+      "macro_f1": 0.8639,
+      "ece": null,
+      "abstention_rate": 0.1714,
+      "fallback_rate": 0.0,
+      "compatible_selection_pct": 98.1,
+      "latency": {
+        "p50_ms": 0.08,
+        "p95_ms": 0.146,
+        "mean_ms": 0.078
+      },
+      "register_route_accuracy": {
+        "conversational": 0.8764,
+        "technical": 0.876
+      },
+      "route_confusion_matrix": {
+        "coding": {
+          "coding": 13,
+          "general_chat": 4,
+          "reasoning": 1
+        },
+        "general_chat": {
+          "general_chat": 66,
+          "web_research": 3,
+          "nira_prime": 1,
+          "reasoning": 1
+        },
+        "multimodal": {
+          "multimodal": 56,
+          "general_chat": 7
+        },
+        "nira_prime": {
+          "nira_prime": 14,
+          "multimodal": 1,
+          "general_chat": 1
+        },
+        "reasoning": {
+          "reasoning": 26,
+          "general_chat": 5,
+          "nira_prime": 1
+        },
+        "web_research": {
+          "web_research": 9,
+          "general_chat": 1
+        }
+      }
+    },
+    "B_laya_multilingual": {
+      "system": "B_laya_en",
+      "count": 210,
+      "route_accuracy": 0.4381,
+      "intent_accuracy": 0.3333,
+      "macro_precision": 0.3884,
+      "macro_recall": 0.4145,
+      "macro_f1": 0.3331,
+      "ece": 0.3614,
+      "abstention_rate": 0.5286,
+      "fallback_rate": 0.0,
+      "compatible_selection_pct": 100.0,
+      "latency": {
+        "p50_ms": 1039.424,
+        "p95_ms": 1416.865,
+        "mean_ms": 1072.038
+      },
+      "register_route_accuracy": {
+        "conversational": 0.3483,
+        "technical": 0.5041
+      },
+      "route_confusion_matrix": {
+        "coding": {
+          "coding": 17,
+          "reasoning": 1
+        },
+        "general_chat": {
+          "general_chat": 13,
+          "coding": 25,
+          "web_research": 13,
+          "system": 4,
+          "multimodal": 6,
+          "reasoning": 9,
+          "nira_prime": 1
+        },
+        "multimodal": {
+          "multimodal": 35,
+          "reasoning": 2,
+          "coding": 17,
+          "web_research": 2,
+          "nira_prime": 6,
+          "system": 1
+        },
+        "nira_prime": {
+          "coding": 10,
+          "nira_prime": 1,
+          "web_research": 1,
+          "general_chat": 3,
+          "multimodal": 1
+        },
+        "reasoning": {
+          "reasoning": 21,
+          "coding": 7,
+          "web_research": 1,
+          "general_chat": 1,
+          "multimodal": 2
+        },
+        "web_research": {
+          "multimodal": 3,
+          "web_research": 5,
+          "system": 1,
+          "coding": 1
+        }
+      }
+    },
+    "C_qwen2_5_0_5b": {
+      "system": "C_qwen2.5_0.5b",
+      "status": "measured",
+      "count": 210,
+      "parse_errors": 0,
+      "route_accuracy": 0.0619,
+      "intent_accuracy": 0.1429,
+      "macro_precision": 0.0044,
+      "macro_recall": 0.0023,
+      "macro_f1": 0.0024,
+      "ece": null,
+      "latency": {
+        "p50_ms": 66.652,
+        "p95_ms": 81.651,
+        "mean_ms": 72.342
+      }
+    },
+    "D_full_hybrid": {
+      "system": "D_full_hybrid",
+      "count": 210,
+      "route_accuracy": 0.8714,
+      "intent_accuracy": 0.781,
+      "macro_precision": 0.7287,
+      "macro_recall": 0.7427,
+      "macro_f1": 0.7337,
+      "ece": 0.1395,
+      "abstention_rate": 0.1095,
+      "fallback_rate": 0.1524,
+      "compatible_selection_pct": 98.1,
+      "latency": {
+        "p50_ms": 0.1,
+        "p95_ms": 831.356,
+        "mean_ms": 188.382
+      },
+      "register_route_accuracy": {
+        "conversational": 0.8652,
+        "technical": 0.876
+      },
+      "route_confusion_matrix": {
+        "coding": {
+          "coding": 15,
+          "general_chat": 2,
+          "reasoning": 1
+        },
+        "general_chat": {
+          "general_chat": 62,
+          "web_research": 3,
+          "coding": 4,
+          "nira_prime": 1,
+          "reasoning": 1
+        },
+        "multimodal": {
+          "multimodal": 57,
+          "general_chat": 5,
+          "nira_prime": 1
+        },
+        "nira_prime": {
+          "nira_prime": 14,
+          "multimodal": 1,
+          "general_chat": 1
+        },
+        "reasoning": {
+          "reasoning": 26,
+          "general_chat": 5,
+          "nira_prime": 1
+        },
+        "web_research": {
+          "web_research": 9,
+          "system": 1
+        }
+      }
+    }
+  },
+  "laya_sample_errors": [
+    {
+      "id": "ev-gc-04",
+      "message": "Ok, entendido, seguimos adelante.",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "general_chat",
+      "pred_intent": "code_generation",
+      "conf": 0.9555
+    },
+    {
+      "id": "ev-gc-05",
+      "message": "¿Cómo te va todo por ahí?",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "general_chat",
+      "pred_intent": "web_research",
+      "conf": 0.9974
+    },
+    {
+      "id": "ev-gc-07",
+      "message": "Cuéntame un chiste corto sobre programadores.",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "general_chat",
+      "pred_intent": "code_explanation",
+      "conf": 0.4905
+    },
+    {
+      "id": "ev-gc-08",
+      "message": "Dame cinco ideas originales para celebrar un cumpleaños.",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "general_chat",
+      "pred_intent": "web_research",
+      "conf": 0.988
+    },
+    {
+      "id": "ev-gc-12",
+      "message": "Excelente trabajo, justo eso necesitaba.",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "general_chat",
+      "pred_intent": "code_generation",
+      "conf": 0.9376
+    },
+    {
+      "id": "ev-gc-13",
+      "message": "Perfecto, doy por cerrada esta prueba de conexión.",
+      "expected_route": "general_chat",
+      "pred_route": "system",
+      "expected_intent": "general_chat",
+      "pred_intent": "system_query",
+      "conf": 0.6978
+    },
+    {
+      "id": "ev-gc-15",
+      "message": "Dame tres frases motivadoras breves para mi equipo.",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "general_chat",
+      "pred_intent": "web_research",
+      "conf": 0.9588
+    },
+    {
+      "id": "ev-fq-02",
+      "message": "¿Quién escribió Cien años de soledad?",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "factual_question",
+      "pred_intent": "web_research",
+      "conf": 0.9961
+    },
+    {
+      "id": "ev-fq-03",
+      "message": "¿Cuántos huesos tiene el cuerpo humano adulto?",
+      "expected_route": "general_chat",
+      "pred_route": "multimodal",
+      "expected_intent": "factual_question",
+      "pred_intent": "document_generation",
+      "conf": 0.7435
+    },
+    {
+      "id": "ev-fq-04",
+      "message": "¿En qué año llegó el ser humano a la Luna?",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "factual_question",
+      "pred_intent": "web_research",
+      "conf": 0.9985
+    },
+    {
+      "id": "ev-fq-05",
+      "message": "¿Cuál es el río más largo de América del Sur?",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "factual_question",
+      "pred_intent": "web_research",
+      "conf": 0.9706
+    },
+    {
+      "id": "ev-fq-06",
+      "message": "¿Qué puerto usa SSH de forma predeterminada?",
+      "expected_route": "general_chat",
+      "pred_route": "system",
+      "expected_intent": "factual_question",
+      "pred_intent": "system_query",
+      "conf": 0.5329
+    },
+    {
+      "id": "ev-fq-07",
+      "message": "¿Qué empresa creó el protocolo WebSocket originalmente o en qué RFC se estandarizó?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "factual_question",
+      "pred_intent": "code_generation",
+      "conf": 0.4082
+    },
+    {
+      "id": "ev-fq-08",
+      "message": "¿Cuál es la complejidad temporal de búsqueda binaria en un arreglo ordenado?",
+      "expected_route": "general_chat",
+      "pred_route": "reasoning",
+      "expected_intent": "factual_question",
+      "pred_intent": "math_reasoning",
+      "conf": 0.5782
+    },
+    {
+      "id": "ev-fq-09",
+      "message": "¿Qué significan las siglas ACID en bases de datos relacionales?",
+      "expected_route": "general_chat",
+      "pred_route": "reasoning",
+      "expected_intent": "factual_question",
+      "pred_intent": "logical_reasoning",
+      "conf": 0.3871
+    },
+    {
+      "id": "ev-fq-10",
+      "message": "¿Cuántos bits tiene una dirección IPv6?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "factual_question",
+      "pred_intent": "code_generation",
+      "conf": 0.5378
+    },
+    {
+      "id": "ev-fq-11",
+      "message": "¿Dónde está ubicado el Museo del Prado?",
+      "expected_route": "general_chat",
+      "pred_route": "multimodal",
+      "expected_intent": "factual_question",
+      "pred_intent": "document_generation",
+      "conf": 0.5799
+    },
+    {
+      "id": "ev-fq-12",
+      "message": "¿Qué elemento químico tiene el símbolo Au?",
+      "expected_route": "general_chat",
+      "pred_route": "reasoning",
+      "expected_intent": "factual_question",
+      "pred_intent": "scientific_reasoning",
+      "conf": 0.6088
+    },
+    {
+      "id": "ev-fq-13",
+      "message": "¿Qué formato de serialización utiliza JSONB internamente en PostgreSQL?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "factual_question",
+      "pred_intent": "code_explanation",
+      "conf": 0.6833
+    },
+    {
+      "id": "ev-fq-14",
+      "message": "¿Cuál es el código HTTP para contenido creado exitosamente?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "factual_question",
+      "pred_intent": "code_explanation",
+      "conf": 0.7324
+    },
+    {
+      "id": "ev-fq-15",
+      "message": "¿Quién descubrió la penicilina?",
+      "expected_route": "general_chat",
+      "pred_route": "web_research",
+      "expected_intent": "factual_question",
+      "pred_intent": "web_research",
+      "conf": 0.9991
+    },
+    {
+      "id": "ev-ex-01",
+      "message": "Explícame cómo funciona el handshake TLS 1.3 paso a paso.",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "explanation",
+      "pred_intent": "code_explanation",
+      "conf": 0.9584
+    },
+    {
+      "id": "ev-ex-02",
+      "message": "¿Qué es el patrón Circuit Breaker en microservicios?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "explanation",
+      "pred_intent": "code_explanation",
+      "conf": 0.9825
+    },
+    {
+      "id": "ev-ex-03",
+      "message": "Explícame por qué ocurren los eclipses lunares.",
+      "expected_route": "general_chat",
+      "pred_route": "multimodal",
+      "expected_intent": "explanation",
+      "pred_intent": "document_generation",
+      "conf": 0.731
+    },
+    {
+      "id": "ev-ex-04",
+      "message": "¿Cómo funciona un horno de microondas para calentar alimentos?",
+      "expected_route": "general_chat",
+      "pred_route": "coding",
+      "expected_intent": "explanation",
+      "pred_intent": "code_explanation",
+      "conf": 0.7862
+    }
+  ]
+}
