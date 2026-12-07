@@ -11,10 +11,21 @@ AdapterFactoryFn = Callable[[str], InferenceAdapter]
 class AdapterManager:
     """Manages reusable InferenceAdapter instances keyed by (runtime, endpoint)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        vllm_api_key: str | None = None,
+        vllm_timeout_seconds: float = 120.0,
+    ) -> None:
+        self._vllm_api_key = vllm_api_key
+        self._vllm_timeout_seconds = vllm_timeout_seconds
         self._factories: dict[str, AdapterFactoryFn] = {
             "ollama": lambda endpoint: OllamaAdapter(endpoint=endpoint),
-            "vllm": lambda endpoint: VLLMAdapter(endpoint=endpoint),
+            "vllm": lambda endpoint: VLLMAdapter(
+                endpoint=endpoint,
+                api_key=self._vllm_api_key,
+                default_timeout=self._vllm_timeout_seconds,
+            ),
         }
         self._instances: dict[tuple[str, str], InferenceAdapter] = {}
 

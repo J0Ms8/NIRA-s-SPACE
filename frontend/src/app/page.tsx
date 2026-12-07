@@ -18,6 +18,7 @@ function provenanceClasses(source: MetricProvenance): string {
 
 export default function SystemConsolePage() {
   const [health, setHealth] = useState<SystemHealthResponse | null>(null);
+  const [liveInfo, setLiveInfo] = useState<{ status: string; environment: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -25,10 +26,24 @@ export default function SystemConsolePage() {
     setLoading(true);
     setError(null);
     try {
-      const data = await niraApi.getSystemHealth();
+      const token =
+        typeof window !== "undefined"
+          ? window.sessionStorage.getItem("nira_access_token") ?? undefined
+          : undefined;
+      const data = await niraApi.getSystemHealth(token);
       setHealth(data);
+      setLiveInfo(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to reach backend API");
+      const msg = err instanceof Error ? err.message : "Failed to reach backend API";
+      try {
+        const live = await niraApi.getSystemLive();
+        setLiveInfo(live);
+        setHealth(null);
+        setError(`Admin telemetry requires administrator login (${msg})`);
+      } catch {
+        setLiveInfo(null);
+        setError(msg);
+      }
     } finally {
       setLoading(false);
     }
@@ -58,9 +73,16 @@ export default function SystemConsolePage() {
         </button>
       </div>
 
+      {liveInfo && (
+        <div className="rounded-xl border border-emerald-800/70 bg-emerald-950/30 p-4 text-sm text-emerald-200">
+          Backend liveness: <code className="font-mono">{liveInfo.status}</code> · Environment:{" "}
+          <code className="font-mono">{liveInfo.environment}</code>
+        </div>
+      )}
+
       {error && (
         <div className="rounded-xl border border-rose-800/70 bg-rose-950/40 p-4 text-sm text-rose-200">
-          Backend unreachable ({API_BASE_URL}): {error}
+          {liveInfo ? error : `Backend unreachable (${API_BASE_URL}): ${error}`}
         </div>
       )}
 

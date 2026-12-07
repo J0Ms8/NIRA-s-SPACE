@@ -518,7 +518,7 @@ def _render_runtime_status(client: NiraConsoleClient, auth: AuthCredentials) -> 
     c_ref, c_probe, _ = st.columns([1.4, 1.8, 3])
     if c_ref.button("Refresh Runtime & System Probes"):
         try:
-            st.session_state["system_health"] = client.get_system_health()
+            st.session_state["system_health"] = client.get_system_health(auth)
             st.session_state["models_health"] = client.get_models_health(auth)
             if st.session_state.get("router_available"):
                 st.session_state["router_health"] = client.get_router_health(auth, probe=False)
@@ -701,14 +701,18 @@ def main() -> None:
 
             if st.button("Check Backend & Router", width="stretch"):
                 try:
-                    st.session_state["system_health"] = client.get_system_health()
+                    st.session_state["system_health"] = client.get_system_health(
+                        st.session_state.get("auth")
+                    )
                     st.session_state["router_available"] = client.check_router_endpoint_available()
                 except ConsoleApiError as exc:
                     st.error(str(exc))
 
             if st.session_state["system_health"] is None:
                 try:
-                    st.session_state["system_health"] = client.get_system_health()
+                    st.session_state["system_health"] = client.get_system_health(
+                        st.session_state.get("auth")
+                    )
                     st.session_state["router_available"] = client.check_router_endpoint_available()
                 except ConsoleApiError as exc:
                     st.session_state["system_health"] = {

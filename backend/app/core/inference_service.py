@@ -1,10 +1,12 @@
+import asyncio
 import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
-from sqlalchemy.ext.asyncio import AsyncSession
+import anyio
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.registry.service import ModelRegistryService
 from app.core.router.classifier import extract_latest_user_message
@@ -82,10 +84,12 @@ class CoreInferenceService:
         registry: ModelRegistryService,
         adapter_manager: AdapterManager,
         router: NiraRouterService | None = None,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         self.registry = registry
         self.adapter_manager = adapter_manager
         self.router = router
+        self.session_factory = session_factory
 
     async def _validate_conversation(
         self, db: AsyncSession, conversation_id: uuid.UUID | None, actor: AuthActor
@@ -96,6 +100,39 @@ class CoreInferenceService:
         if not conv or conv.user_id != actor.user_id:
             raise ModelNotFoundError("Conversation not found for current user")
         return conv
+
+    @staticmethod
+    def _persist_chat_messages(
+        db: AsyncSession,
+        *,
+        conversation_id: uuid.UUID,
+        user_content: str,
+        assistant_content: str,
+        model_id: str,
+        routing_decision: RoutingDecision | None,
+        token_usage: dict[str, Any] | None,
+        latency_ms: float | None,
+    ) -> None:
+        db.add(
+            Message(
+                conversation_id=conversation_id,
+                role="user",
+                content=user_content,
+            )
+        )
+        db.add(
+            Message(
+                conversation_id=conversation_id,
+                role="assistant",
+                content=assistant_content,
+                model_used_id=model_id,
+                routing_decision=(
+                    routing_decision.model_dump(mode="json") if routing_decision else None
+                ),
+                token_usage=token_usage,
+                latency_ms=latency_ms,
+            )
+        )
 
     async def prepare_execution(
         self,
@@ -241,25 +278,15 @@ class CoreInferenceService:
             raise
 
         if conversation_id is not None:
-            db.add(
-                Message(
-                    conversation_id=conversation_id,
-                    role="user",
-                    content=_flatten_message_text(messages),
-                )
-            )
-            db.add(
-                Message(
-                    conversation_id=conversation_id,
-                    role="assistant",
-                    content=result.content,
-                    model_used_id=model_row.id,
-                    routing_decision=(
-                        routing_decision.model_dump(mode="json") if routing_decision else None
-                    ),
-                    token_usage=result.metrics.usage.model_dump(),
-                    latency_ms=result.metrics.total_latency_ms.value,
-                )
+            self._persist_chat_messages(
+                db,
+                conversation_id=conversation_id,
+                user_content=_flatten_message_text(messages),
+                assistant_content=result.content,
+                model_id=model_row.id,
+                routing_decision=routing_decision,
+                token_usage=result.metrics.usage.model_dump(),
+                latency_ms=result.metrics.total_latency_ms.value,
             )
 
         await self._record_execution_audit(
@@ -275,6 +302,87 @@ class CoreInferenceService:
             ip_address=ip_address,
         )
         return model_row, result, routing_decision
+
+    async def _finalize_stream_persistence(
+        self,
+        *,
+        fallback_db: AsyncSession,
+        actor: AuthActor,
+        model_row: ModelRecordORM,
+        conversation_id: uuid.UUID | None,
+        user_content: str,
+        assistant_content: str,
+        routing_decision: RoutingDecision | None,
+        stream_status: str,
+        stream_completed: bool,
+        metrics: Any,
+        err_msg: str | None,
+        ip_address: str | None,
+        request_id: str | None,
+    ) -> None:
+        usage_dict = metrics.usage.model_dump() if metrics else None
+        latency_ms = metrics.total_latency_ms.value if metrics else None
+        ttft_ms = metrics.ttft_ms.value if metrics else None
+        extra_details = {
+            "chars_generated": len(assistant_content),
+            "completed": stream_completed,
+        }
+
+        async def _write_records(target_db: AsyncSession) -> None:
+            # Never persist incomplete responses from failed/cancelled streams as messages.
+            if stream_status == "success" and stream_completed and conversation_id is not None:
+                self._persist_chat_messages(
+                    target_db,
+                    conversation_id=conversation_id,
+                    user_content=user_content,
+                    assistant_content=assistant_content,
+                    model_id=model_row.id,
+                    routing_decision=routing_decision,
+                    token_usage=usage_dict,
+                    latency_ms=latency_ms,
+                )
+            await self._record_execution_audit(
+                target_db,
+                actor=actor,
+                model_row=model_row,
+                conversation_id=conversation_id,
+                status=stream_status,
+                latency_ms=latency_ms,
+                ttft_ms=ttft_ms,
+                usage=usage_dict,
+                error=err_msg,
+                ip_address=ip_address,
+                action="inference.stream",
+                event="inference.stream",
+                request_id=request_id,
+                extra_details=extra_details,
+            )
+            await target_db.commit()
+
+        try:
+            with anyio.CancelScope(shield=True):
+                with anyio.fail_after(5.0):
+                    if self.session_factory is not None:
+                        async with self.session_factory() as persist_db:
+                            try:
+                                await _write_records(persist_db)
+                            except Exception:
+                                if persist_db.in_transaction():
+                                    await persist_db.rollback()
+                                raise
+                    else:
+                        try:
+                            await _write_records(fallback_db)
+                        except Exception:
+                            if fallback_db.in_transaction():
+                                await fallback_db.rollback()
+                            raise
+        except Exception:
+            logger.exception(
+                "Failed persisting stream audit/messages (request_id=%s, status=%s)",
+                request_id,
+                stream_status,
+            )
 
     async def chat_stream(
         self,
@@ -310,11 +418,18 @@ class CoreInferenceService:
         )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
         upstream = adapter.chat_stream(gen_req)
+        captured_request_id = request_id_ctx.get()
+        user_text = _flatten_message_text(messages)
+        # Commit routing trace / auth metadata before opening a long-lived SSE stream
+        # so the request session holds no open DB write transaction during generation.
+        if db.in_transaction():
+            await db.commit()
 
         async def _observed_stream() -> AsyncIterator[StreamChunk]:
             collected: list[str] = []
             final_chunk: StreamChunk | None = None
-            status = "success"
+            stream_completed = False
+            stream_status = "error"
             err_msg: str | None = None
             try:
                 async for chunk in upstream:
@@ -322,37 +437,45 @@ class CoreInferenceService:
                         collected.append(chunk.delta)
                     if chunk.done:
                         final_chunk = chunk
+                        stream_completed = True
+                        stream_status = "success"
                     yield chunk
+                if not stream_completed:
+                    stream_status = "error"
+                    err_msg = "Stream ended without completion sentinel"
+            except (asyncio.CancelledError, GeneratorExit):
+                stream_status = "cancelled"
+                err_msg = "Stream cancelled or client disconnected before completion"
+                raise
             except Exception as exc:
-                status = "error"
+                stream_status = "error"
                 err_msg = str(exc)
                 raise
             finally:
-                aclose = getattr(upstream, "aclose", None)
-                if callable(aclose):
-                    await aclose()
-                metrics = final_chunk.metrics if final_chunk else None
-                logger.info(
-                    json.dumps(
-                        {
-                            "event": "inference.stream",
-                            "request_id": request_id_ctx.get(),
-                            "user_id": str(actor.user_id),
-                            "conversation_id": str(conversation_id)
-                            if conversation_id
-                            else None,
-                            "model_id": model_row.id,
-                            "runtime": model_row.runtime,
-                            "status": status,
-                            "latency_ms": metrics.total_latency_ms.value
-                            if metrics
-                            else None,
-                            "ttft_ms": metrics.ttft_ms.value if metrics else None,
-                            "usage": metrics.usage.model_dump() if metrics else None,
-                            "error": err_msg,
-                        }
+                with anyio.CancelScope(shield=True):
+                    aclose = getattr(upstream, "aclose", None)
+                    if callable(aclose):
+                        try:
+                            with anyio.fail_after(3.0):
+                                await aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing upstream stream", exc_info=True)
+                    metrics = final_chunk.metrics if final_chunk else None
+                    await self._finalize_stream_persistence(
+                        fallback_db=db,
+                        actor=actor,
+                        model_row=model_row,
+                        conversation_id=conversation_id,
+                        user_content=user_text,
+                        assistant_content="".join(collected),
+                        routing_decision=routing_decision,
+                        stream_status=stream_status,
+                        stream_completed=stream_completed,
+                        metrics=metrics,
+                        err_msg=err_msg,
+                        ip_address=ip_address,
+                        request_id=captured_request_id,
                     )
-                )
 
         return model_row, _observed_stream(), routing_decision
 
@@ -369,12 +492,17 @@ class CoreInferenceService:
         usage: dict[str, Any] | None,
         error: str | None,
         ip_address: str | None,
+        action: str = "inference.chat",
+        event: str = "inference.chat",
+        request_id: str | None = None,
+        extra_details: dict[str, Any] | None = None,
     ) -> None:
+        req_id = request_id if request_id is not None else request_id_ctx.get()
         logger.info(
             json.dumps(
                 {
-                    "event": "inference.chat",
-                    "request_id": request_id_ctx.get(),
+                    "event": event,
+                    "request_id": req_id,
                     "user_id": str(actor.user_id),
                     "conversation_id": str(conversation_id) if conversation_id else None,
                     "model_id": model_row.id,
@@ -387,22 +515,26 @@ class CoreInferenceService:
                 }
             )
         )
+        details: dict[str, Any] = {
+            "request_id": req_id,
+            "conversation_id": str(conversation_id) if conversation_id else None,
+            "runtime": model_row.runtime,
+            "latency_ms": latency_ms,
+            "ttft_ms": ttft_ms,
+            "usage": usage,
+            "error": error,
+        }
+        if extra_details:
+            details.update(extra_details)
+
         await write_audit_log(
             db,
-            action="inference.chat",
+            action=action,
             resource_type="model",
             resource_id=model_row.id,
             status=status,
             user_id=actor.user_id,
             api_key_id=actor.api_key_id,
             ip_address=ip_address,
-            details={
-                "request_id": request_id_ctx.get(),
-                "conversation_id": str(conversation_id) if conversation_id else None,
-                "runtime": model_row.runtime,
-                "latency_ms": latency_ms,
-                "ttft_ms": ttft_ms,
-                "usage": usage,
-                "error": error,
-            },
+            details=details,
         )

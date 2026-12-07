@@ -34,6 +34,9 @@ export default function AuthAndKeysPage() {
         mode === "register"
           ? await niraApi.register(email, password)
           : await niraApi.login(email, password);
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem("nira_access_token", res.access_token);
+      }
       setTokens(res);
       await refreshSessionData(res.access_token);
       setStatusMsg(`Authenticated as ${res.email} (${res.role})`);
@@ -69,6 +72,9 @@ export default function AuthAndKeysPage() {
   async function handleLogout() {
     if (!tokens) return;
     await niraApi.logout(tokens.refresh_token, tokens.access_token);
+    if (typeof window !== "undefined") {
+      window.sessionStorage.removeItem("nira_access_token");
+    }
     setTokens(null);
     setMe(null);
     setKeys([]);

@@ -1,0 +1,326 @@
+# ==============================================================================
+# NIRA SPACE — PRODUCTION Infrastructure (2x NVIDIA H200 141GB HBM3e + NVLink)
+# Usage:
+#   1. Run explicit DB migrations first (never auto-migrate inside API replicas):
+#      docker compose -f infra/docker-compose.production.yml --env-file .env.production up -d --wait postgres
+#      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile migrate run --rm db-migrate
+#   2. Start stateful services + backend + frontend (+ vLLM GPU workers):
+#      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile gpu up -d --build
+#   3. Note: Set EDGE_BIND_IP=127.0.0.1 behind Nginx/Caddy/Traefik TLS reverse proxy.
+# ==============================================================================
+
+name: nira-space-prod
+
+networks:
+  nira-internal:
+    driver: bridge
+    internal: true
+  nira-edge:
+    driver: bridge
+
+volumes:
+  nira_prod_pg_data:
+  nira_prod_redis_data:
+  nira_prod_minio_data:
+  nira_prod_hf_cache:
+  nira_prod_laya_cache:
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: nira-prod-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - nira_prod_pg_data:/var/lib/postgresql/data
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: nira-prod-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    volumes:
+      - nira_prod_redis_data:/data
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    container_name: nira-prod-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD must be set}
+    volumes:
+      - nira_prod_minio_data:/data
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  vllm-prime:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    container_name: nira-vllm-prime
+    profiles: ["gpu", "prime", "all"]
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      NCCL_DEBUG: WARN
+    command:
+      - --model
+      - ${VLLM_PRIME_MODEL:-Qwen/Qwen2.5-72B-Instruct}
+      - --tensor-parallel-size
+      - "2"
+      - --quantization
+      - ${VLLM_PRIME_QUANTIZATION:-fp8}
+      - --gpu-memory-utilization
+      - ${VLLM_PRIME_GPU_UTIL:-0.48}
+      - --max-model-len
+      - ${VLLM_PRIME_MAX_MODEL_LEN:-32768}
+      - --max-num-seqs
+      - ${VLLM_PRIME_MAX_NUM_SEQS:-16}
+      - --enable-prefix-caching
+      - --api-key
+      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 300s
+      retries: 15
+
+  vllm-code:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    container_name: nira-vllm-code
+    profiles: ["gpu", "specialists", "all"]
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+    command:
+      - --model
+      - ${VLLM_CODE_MODEL:-Qwen/Qwen2.5-Coder-32B-Instruct}
+      - --tensor-parallel-size
+      - "1"
+      - --quantization
+      - ${VLLM_CODE_QUANTIZATION:-fp8}
+      - --gpu-memory-utilization
+      - ${VLLM_CODE_GPU_UTIL:-0.38}
+      - --max-model-len
+      - ${VLLM_CODE_MAX_MODEL_LEN:-32768}
+      - --max-num-seqs
+      - ${VLLM_CODE_MAX_NUM_SEQS:-12}
+      - --enable-prefix-caching
+      - --api-key
+      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 240s
+      retries: 12
+
+  vllm-vision:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    container_name: nira-vllm-vision
+    profiles: ["gpu", "specialists", "all"]
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+    command:
+      - --model
+      - ${VLLM_VISION_MODEL:-Qwen/Qwen2.5-VL-32B-Instruct}
+      - --tensor-parallel-size
+      - "1"
+      - --quantization
+      - ${VLLM_VISION_QUANTIZATION:-fp8}
+      - --gpu-memory-utilization
+      - ${VLLM_VISION_GPU_UTIL:-0.38}
+      - --max-model-len
+      - ${VLLM_VISION_MAX_MODEL_LEN:-16384}
+      - --max-num-seqs
+      - ${VLLM_VISION_MAX_NUM_SEQS:-8}
+      - --enable-prefix-caching
+      - --api-key
+      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8002"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8002/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 240s
+      retries: 12
+
+  db-migrate:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_DECISION_EXTRA: "false"
+    container_name: nira-prod-db-migrate
+    profiles: ["migrate"]
+    restart: "no"
+    env_file:
+      - path: ../.env.production
+        required: false
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+    command: ["alembic", "upgrade", "head"]
+    networks:
+      - nira-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_DECISION_EXTRA: ${INSTALL_DECISION_EXTRA:-true}
+    container_name: nira-prod-backend
+    restart: unless-stopped
+    env_file:
+      - path: ../.env.production
+        required: false
+    environment:
+      ENVIRONMENT: production
+      API_HOST: 0.0.0.0
+      API_PORT: 8000
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      PROD_MODEL_PROFILE: ${PROD_MODEL_PROFILE:-prod-h200-dual}
+      VLLM_ENABLED: "true"
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      VLLM_PRIME_ENDPOINT: ${VLLM_PRIME_ENDPOINT:-http://vllm-prime:8000/v1}
+      VLLM_CODE_ENDPOINT: ${VLLM_CODE_ENDPOINT:-http://vllm-code:8001/v1}
+      VLLM_VISION_ENDPOINT: ${VLLM_VISION_ENDPOINT:-http://vllm-vision:8002/v1}
+      HF_HOME: /home/nira/.cache/huggingface
+    volumes:
+      - nira_prod_laya_cache:/home/nira/.cache/huggingface
+    ports:
+      - "${EDGE_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
+    networks:
+      - nira-internal
+      - nira-edge
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/v1/system/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}
+    container_name: nira-prod-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}
+    ports:
+      - "${EDGE_BIND_IP:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
+    networks:
+      - nira-edge
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
+      retries: 5

@@ -184,9 +184,20 @@ class NiraConsoleClient:
             return None, req_id
         return resp.json(), req_id
 
-    def get_system_health(self) -> dict[str, Any]:
-        data, _ = self._request("GET", "/api/v1/system/health")
+    def get_system_live(self) -> dict[str, Any]:
+        data, _ = self._request("GET", "/api/v1/system/live")
         return dict(data)
+
+    def get_system_health(self, auth: AuthCredentials | None = None) -> dict[str, Any]:
+        try:
+            data, _ = self._request("GET", "/api/v1/system/health", auth=auth)
+            return dict(data)
+        except ConsoleApiError as exc:
+            if exc.status_code in (401, 403):
+                live = self.get_system_live()
+                live["restricted"] = True
+                return live
+            raise
 
     def check_router_endpoint_available(self) -> bool:
         try:

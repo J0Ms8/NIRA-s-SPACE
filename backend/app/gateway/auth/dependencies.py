@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -23,6 +23,38 @@ class AuthActor:
     api_key_id: uuid.UUID | None
     scopes: list[str]
     rate_limit_rpm: int
+
+
+def actor_has_scope(actor: AuthActor, *accepted_scopes: str) -> bool:
+    """Evaluate granted scopes, supporting exact matches, '*', and '<namespace>:*'."""
+    if not accepted_scopes:
+        return True
+    granted = {s.strip().lower() for s in actor.scopes if s and s.strip()}
+    if "*" in granted:
+        return True
+    for candidate in accepted_scopes:
+        req = candidate.strip().lower()
+        if req in granted:
+            return True
+        if ":" in req:
+            ns = req.split(":", 1)[0]
+            if f"{ns}:*" in granted:
+                return True
+    return False
+
+
+def require_scopes(*accepted_scopes: str) -> Callable[[AuthActor], AuthActor]:
+    """Dependency enforcing that the authenticated actor (JWT or API key) has required scopes."""
+
+    async def _dependency(actor: AuthActor = Depends(get_current_actor)) -> AuthActor:
+        if not actor_has_scope(actor, *accepted_scopes):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Missing required scope: {' or '.join(accepted_scopes)}",
+            )
+        return actor
+
+    return _dependency
 
 
 async def get_settings_dep(request: Request) -> Settings:

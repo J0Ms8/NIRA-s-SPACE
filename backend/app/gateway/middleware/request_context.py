@@ -22,6 +22,10 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             response = await call_next(request)
             elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
             response.headers["X-Request-ID"] = req_id
+            rl_headers = getattr(request.state, "rate_limit_headers", None)
+            if isinstance(rl_headers, dict):
+                for header_name, header_val in rl_headers.items():
+                    response.headers.setdefault(header_name, str(header_val))
             logger.info(
                 "%s %s -> %s (%.2f ms)",
                 request.method,

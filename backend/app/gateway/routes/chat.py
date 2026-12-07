@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
@@ -10,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.inference_service import CoreInferenceService
 from app.core.router.schemas import RoutingDecision
-from app.gateway.auth.dependencies import AuthActor, get_db
+from app.gateway.auth.dependencies import AuthActor, get_db, require_scopes
 from app.gateway.middleware.rate_limit import enforce_rate_limit
 from app.inference.errors import (
     CapabilityMismatchError,
@@ -23,8 +24,10 @@ from app.inference.errors import (
     RuntimeUnavailableError,
 )
 from app.inference.schemas import ChatMessage, InferenceMetrics
+from app.observability.logging import request_id_ctx
 
 router = APIRouter(prefix="/api/v1/chat", tags=["Chat & Inference"])
+logger = logging.getLogger("nira.gateway.chat")
 
 
 class ChatCompletionRequest(BaseModel):
@@ -64,6 +67,7 @@ class NiraCompletionMetadata(BaseModel):
     runtime: str
     runtime_model_id: str
     selection_mode: Literal["auto", "explicit"]
+    conversation_id: uuid.UUID | None = None
     metrics: InferenceMetrics
     routing: RoutingDecision | None = None
 
@@ -98,6 +102,65 @@ def _map_inference_error(exc: InferenceError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc))
 
 
+def _sanitize_sse_error(exc: Exception) -> dict[str, Any]:
+    req_id = request_id_ctx.get()
+    if isinstance(exc, InferenceTimeoutError):
+        return {
+            "error": {
+                "type": "InferenceTimeoutError",
+                "message": "Inference request timed out",
+                "request_id": req_id,
+            }
+        }
+    if isinstance(exc, RuntimeUnavailableError):
+        return {
+            "error": {
+                "type": "RuntimeUnavailableError",
+                "message": "Inference runtime is currently unavailable",
+                "request_id": req_id,
+            }
+        }
+    if isinstance(exc, (ModelNotFoundError, ModelNotFoundInRuntimeError)):
+        return {
+            "error": {
+                "type": type(exc).__name__,
+                "message": "Requested model is not available",
+                "request_id": req_id,
+            }
+        }
+    if isinstance(exc, CapabilityMismatchError):
+        return {
+            "error": {
+                "type": "CapabilityMismatchError",
+                "message": "Selected model does not support the requested capabilities",
+                "request_id": req_id,
+            }
+        }
+    if isinstance(exc, InvalidInferenceRequestError):
+        return {
+            "error": {
+                "type": "InvalidInferenceRequestError",
+                "message": "Invalid inference request parameters",
+                "request_id": req_id,
+            }
+        }
+    if isinstance(exc, InferenceError):
+        return {
+            "error": {
+                "type": type(exc).__name__,
+                "message": "Inference execution failed",
+                "request_id": req_id,
+            }
+        }
+    return {
+        "error": {
+            "type": "InternalStreamError",
+            "message": "An internal error occurred during streaming",
+            "request_id": req_id,
+        }
+    }
+
+
 async def _sse_generator(
     *,
     request: Request,
@@ -106,14 +169,17 @@ async def _sse_generator(
     runtime_model_id: str,
     selection_mode: str,
     stream: AsyncIterator,
+    conversation_id: uuid.UUID | None = None,
     routing_decision: RoutingDecision | None = None,
 ) -> AsyncIterator[str]:
+    client_disconnected = False
     try:
         start_nira: dict[str, Any] = {
             "model_id": model_id,
             "runtime": runtime,
             "runtime_model_id": runtime_model_id,
             "selection_mode": selection_mode,
+            "conversation_id": str(conversation_id) if conversation_id else None,
         }
         if routing_decision is not None:
             start_nira["routing"] = routing_decision.model_dump(mode="json")
@@ -125,6 +191,7 @@ async def _sse_generator(
 
         async for chunk in stream:
             if await request.is_disconnected():
+                client_disconnected = True
                 break
             payload: dict[str, Any] = {
                 "id": chunk.id,
@@ -151,16 +218,23 @@ async def _sse_generator(
                 payload["nira"]["metrics"] = chunk.metrics.model_dump(mode="json")
             yield f"data: {json.dumps(payload)}\n\n"
     except InferenceError as exc:
-        err_payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
-        yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
-    except Exception as exc:
-        err_payload = {"error": {"type": "InternalStreamError", "message": str(exc)}}
+        logger.warning(
+            "SSE inference error (request_id=%s, type=%s): %s",
+            request_id_ctx.get(),
+            type(exc).__name__,
+            exc,
+        )
+        yield f"event: error\ndata: {json.dumps(_sanitize_sse_error(exc))}\n\n"
+    except Exception:
+        logger.exception("Unhandled SSE streaming error (request_id=%s)", request_id_ctx.get())
+        err_payload = _sanitize_sse_error(RuntimeError("internal"))
         yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
     finally:
         aclose = getattr(stream, "aclose", None)
         if callable(aclose):
             await aclose()
-        yield "data: [DONE]\n\n"
+        if not client_disconnected:
+            yield "data: [DONE]\n\n"
 
 
 @router.post("/completions")
@@ -168,6 +242,7 @@ async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("chat:invoke")),
     db: AsyncSession = Depends(get_db),
     core: CoreInferenceService = Depends(_get_core_inference),
 ):
@@ -204,6 +279,7 @@ async def chat_completions(
                 runtime_model_id=model_row.runtime_model_id,
                 selection_mode=selection_mode,
                 stream=stream,
+                conversation_id=payload.conversation_id,
                 routing_decision=routing_decision,
             ),
             media_type="text/event-stream",
@@ -252,6 +328,7 @@ async def chat_completions(
             runtime=model_row.runtime,
             runtime_model_id=model_row.runtime_model_id,
             selection_mode=selection_mode,
+            conversation_id=payload.conversation_id,
             metrics=result.metrics,
             routing=routing_decision,
         ),
@@ -263,6 +340,7 @@ async def chat_stream(
     payload: ChatCompletionRequest,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("chat:invoke")),
     db: AsyncSession = Depends(get_db),
     core: CoreInferenceService = Depends(_get_core_inference),
 ) -> StreamingResponse:
@@ -297,6 +375,7 @@ async def chat_stream(
             runtime_model_id=model_row.runtime_model_id,
             selection_mode=selection_mode,
             stream=stream,
+            conversation_id=payload.conversation_id,
             routing_decision=routing_decision,
         ),
         media_type="text/event-stream",

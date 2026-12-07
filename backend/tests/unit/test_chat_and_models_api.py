@@ -79,6 +79,7 @@ def _build_api_client(tmp_path: Path) -> TestClient:
         local_storage_path=str(tmp_path / "obj"),
         ollama_base_url="http://127.0.0.1:11434",
         jwt_secret_key="unit-test-secret-key-minimum-length-64-characters-long-00002",
+        admin_bootstrap_token="unit-test-bootstrap-token-minimum-32-chars",
     )
     app = create_app(settings)
     app.state.adapter_manager.register("ollama", _make_mock_ollama_adapter)
@@ -96,9 +97,10 @@ def test_models_rbac_endpoint_hiding_and_chat_completions_stream(tmp_path: Path)
         # Unauthenticated rejected
         assert client.get("/api/v1/models").status_code == 401
 
-        # User 1 = admin, User 2 = regular user
+        # User 1 = bootstrapped admin, User 2 = regular user
         r1 = client.post(
-            "/api/v1/auth/register",
+            "/api/v1/auth/bootstrap-admin",
+            headers={"X-Bootstrap-Token": "unit-test-bootstrap-token-minimum-32-chars"},
             json={"email": "admin2@example.com", "password": "StrongPassword123!"},
         )
         assert r1.status_code == 201

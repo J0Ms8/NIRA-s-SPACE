@@ -49,22 +49,26 @@ class RateLimiter:
         return allowed, remaining, reset_seconds
 
 
-async def enforce_rate_limit(
+async def _apply_limit(
+    *,
     request: Request,
     response: Response,
-    actor: AuthActor = Depends(get_current_actor),
-    settings: Settings = Depends(get_settings_dep),
-) -> AuthActor:
+    actor_key: str,
+    limit: int,
+) -> None:
     limiter: RateLimiter = request.app.state.rate_limiter
     redis_wrapper: RedisWrapper | None = getattr(request.app.state, "redis_wrapper", None)
-    actor_key = f"key:{actor.api_key_id}" if actor.api_key_id else f"user:{actor.user_id}"
-    limit = actor.rate_limit_rpm or settings.rate_limit_default_rpm
     allowed, remaining, reset_seconds = await limiter.check(
         actor_key=actor_key, limit_rpm=limit, redis_wrapper=redis_wrapper
     )
-    response.headers["X-RateLimit-Limit"] = str(limit)
-    response.headers["X-RateLimit-Remaining"] = str(remaining)
-    response.headers["X-RateLimit-Reset"] = str(reset_seconds)
+    rl_headers = {
+        "X-RateLimit-Limit": str(limit),
+        "X-RateLimit-Remaining": str(remaining),
+        "X-RateLimit-Reset": str(reset_seconds),
+    }
+    request.state.rate_limit_headers = rl_headers
+    for header_name, header_val in rl_headers.items():
+        response.headers[header_name] = header_val
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -76,4 +80,33 @@ async def enforce_rate_limit(
                 "X-RateLimit-Reset": str(reset_seconds),
             },
         )
+
+
+async def enforce_rate_limit(
+    request: Request,
+    response: Response,
+    actor: AuthActor = Depends(get_current_actor),
+    settings: Settings = Depends(get_settings_dep),
+) -> AuthActor:
+    actor_key = f"key:{actor.api_key_id}" if actor.api_key_id else f"user:{actor.user_id}"
+    limit = actor.rate_limit_rpm or settings.rate_limit_default_rpm
+    await _apply_limit(request=request, response=response, actor_key=actor_key, limit=limit)
     return actor
+
+
+async def enforce_auth_rate_limit(
+    request: Request,
+    response: Response,
+    settings: Settings = Depends(get_settings_dep),
+) -> None:
+    """Rate limit unauthenticated auth endpoints (register/login/refresh/bootstrap) by IP + path."""
+    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    route_tag = request.url.path.rsplit("/", 1)[-1] or "auth"
+    actor_key = f"auth:{route_tag}:{client_ip}"
+    await _apply_limit(
+        request=request,
+        response=response,
+        actor_key=actor_key,
+        limit=settings.auth_rate_limit_rpm,
+    )

@@ -87,15 +87,60 @@ class ModelProfilesFile(BaseModel):
             if self.hardware_constraints.get("unified_memory_assumed", True):
                 raise ValueError("Production H200 config must keep unified_memory_assumed=false")
             per_gpu_vram = float(self.hardware_constraints.get("vram_per_gpu_gb", 141.0))
-            for profile in self.profiles.values():
+            max_combined_util = float(
+                self.hardware_constraints.get("max_combined_gpu_utilization", 0.90)
+            )
+            for profile_name, profile in self.profiles.items():
+                gpu_util_sum: dict[int, float] = {}
+                gpu_vram_sum: dict[int, float] = {}
                 for model in profile.models:
-                    per_device_need = (
-                        model.estimated_vram_gb / model.gpu_assignment.tensor_parallel_size
-                    )
+                    tp = model.gpu_assignment.tensor_parallel_size
+                    per_device_need = model.estimated_vram_gb / tp
                     if per_device_need > per_gpu_vram:
                         raise ValueError(
                             f"Model '{model.id}' requires {per_device_need:.1f} GB per GPU, "
                             f"exceeding {per_gpu_vram} GB HBM3e"
+                        )
+                    util_raw = model.inference_config.get("gpu_memory_utilization")
+                    if util_raw is not None:
+                        util = float(util_raw)
+                        if not (0.0 < util <= 0.95):
+                            raise ValueError(
+                                f"Model '{model.id}' in '{profile_name}' has invalid "
+                                f"gpu_memory_utilization={util}"
+                            )
+                        weights_per_gpu = model.estimated_size_gb / tp
+                        overhead_floor = float(
+                            model.inference_config.get("runtime_overhead_gb_per_gpu", 4.0)
+                        )
+                        reserved_gb = util * per_gpu_vram
+                        if reserved_gb < weights_per_gpu + overhead_floor:
+                            raise ValueError(
+                                f"Model '{model.id}' in '{profile_name}' allocates "
+                                f"{reserved_gb:.1f} GB/GPU (util={util}), below weights+overhead "
+                                f"floor {weights_per_gpu + overhead_floor:.1f} GB/GPU"
+                            )
+                        if model.residency_policy == "always_resident":
+                            for gpu_id in model.gpu_assignment.device_ids:
+                                gpu_util_sum[gpu_id] = gpu_util_sum.get(gpu_id, 0.0) + util
+                    if model.residency_policy == "always_resident":
+                        for gpu_id in model.gpu_assignment.device_ids:
+                            gpu_vram_sum[gpu_id] = (
+                                gpu_vram_sum.get(gpu_id, 0.0) + per_device_need
+                            )
+
+                for gpu_id, total_util in gpu_util_sum.items():
+                    if total_util > max_combined_util + 1e-6:
+                        raise ValueError(
+                            f"Profile '{profile_name}' oversubscribes GPU {gpu_id} utilization: "
+                            f"{total_util:.2f} > {max_combined_util:.2f}"
+                        )
+                for gpu_id, total_vram in gpu_vram_sum.items():
+                    max_budget_gb = per_gpu_vram * max_combined_util + 0.5
+                    if total_vram > max_budget_gb:
+                        raise ValueError(
+                            f"Profile '{profile_name}' oversubscribes GPU {gpu_id} VRAM: "
+                            f"{total_vram:.1f} GB > {max_budget_gb:.1f} GB"
                         )
         return self
 

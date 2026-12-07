@@ -49,8 +49,12 @@ async function apiRequest<T>(
 }
 
 export const niraApi = {
-  getSystemHealth: () => apiRequest<SystemHealthResponse>("/api/v1/system/health"),
-  getSystemQueues: () => apiRequest<QueueLaneInfo[]>("/api/v1/system/queues"),
+  getSystemLive: () =>
+    apiRequest<{ status: string; environment: string }>("/api/v1/system/live"),
+  getSystemHealth: (accessToken?: string) =>
+    apiRequest<SystemHealthResponse>("/api/v1/system/health", {}, accessToken),
+  getSystemQueues: (accessToken?: string) =>
+    apiRequest<QueueLaneInfo[]>("/api/v1/system/queues", {}, accessToken),
   register: (email: string, password: string) =>
     apiRequest<TokenResponse>("/api/v1/auth/register", {
       method: "POST",
