@@ -9,7 +9,7 @@ from app.core.registry.schemas import (
     ModelUpdateRequest,
 )
 from app.core.registry.service import ModelRegistryService, orm_to_public
-from app.gateway.auth.dependencies import AuthActor, get_db, require_admin
+from app.gateway.auth.dependencies import AuthActor, get_db, require_admin, require_scopes
 from app.gateway.middleware.rate_limit import enforce_rate_limit
 from app.inference.errors import InvalidInferenceRequestError, ModelNotFoundError
 from app.observability.audit import write_audit_log
@@ -32,6 +32,7 @@ async def list_models(
     routable_only: bool = Query(default=False),
     refresh_health: bool = Query(default=False),
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("models:read")),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),
 ) -> list[ModelPublicResponse]:
@@ -47,6 +48,7 @@ async def list_models(
 @router.get("/health", response_model=ModelsHealthResponse)
 async def models_health(
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("models:read")),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),
 ) -> ModelsHealthResponse:
@@ -58,6 +60,7 @@ async def models_health(
 async def get_model(
     model_id: str,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("models:read")),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),
 ) -> ModelPublicResponse:
@@ -74,6 +77,7 @@ async def register_model(
     payload: ModelRegisterRequest,
     request: Request,
     admin: AuthActor = Depends(require_admin),
+    _scopes: AuthActor = Depends(require_scopes("models:write")),
     _rl: AuthActor = Depends(enforce_rate_limit),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),
@@ -104,6 +108,7 @@ async def update_model(
     payload: ModelUpdateRequest,
     request: Request,
     admin: AuthActor = Depends(require_admin),
+    _scopes: AuthActor = Depends(require_scopes("models:write")),
     _rl: AuthActor = Depends(enforce_rate_limit),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),
@@ -136,6 +141,7 @@ async def delete_or_disable_model(
     request: Request,
     hard_delete: bool = Query(default=False),
     admin: AuthActor = Depends(require_admin),
+    _scopes: AuthActor = Depends(require_scopes("models:write")),
     _rl: AuthActor = Depends(enforce_rate_limit),
     db: AsyncSession = Depends(get_db),
     registry: ModelRegistryService = Depends(_get_registry),

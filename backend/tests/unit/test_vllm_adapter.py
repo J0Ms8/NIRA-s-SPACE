@@ -158,3 +158,117 @@ async def test_vllm_http_errors_and_timeouts() -> None:
                 timeout_seconds=1.0,
             )
         )
+
+
+async def test_vllm_api_key_forwarding_auth_errors_and_registry_sync(
+    tmp_path,
+) -> None:
+    from pathlib import Path
+
+    from app.config.settings import Settings
+    from app.core.registry.service import ModelRegistryService
+    from app.inference.factory import AdapterManager
+    from app.storage.db import Base, create_engine_and_sessionmaker
+
+    seen_auth_headers: list[str | None] = []
+
+    def auth_handler(request: httpx.Request) -> httpx.Response:
+        seen_auth_headers.append(request.headers.get("Authorization"))
+        if request.headers.get("Authorization") != "Bearer test-vllm-secret-123":
+            return httpx.Response(401, json={"error": "unauthorized"})
+        if request.url.path == "/health":
+            return httpx.Response(200)
+        if request.url.path == "/v1/models":
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "Qwen/Qwen2.5-72B-Instruct", "max_model_len": 16384}]},
+            )
+        if request.url.path == "/v1/chat/completions":
+            chunk = {
+                "id": "c1",
+                "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": None}],
+            }
+            done_chunk = {
+                "id": "c1",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            sse = (
+                f"data: {json.dumps(chunk)}\n\n"
+                f"data: {json.dumps(done_chunk)}\n\n"
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, text=sse)
+        return httpx.Response(404)
+
+    # AdapterManager forwards vllm_api_key automatically
+    mgr = AdapterManager(vllm_api_key="test-vllm-secret-123")
+    real_created = mgr.get_adapter("vllm", "http://vllm-prime:8000/v1")
+    assert isinstance(real_created, VLLMAdapter)
+    assert real_created._client.headers.get("Authorization") == "Bearer test-vllm-secret-123"
+    await mgr.close_all()
+
+    # Unauthorized response fails health_check clearly
+    unauth_adapter = VLLMAdapter(
+        "http://mock-vllm:8000", client=_make_vllm_client(auth_handler)
+    )
+    bad_health = await unauth_adapter.health_check()
+    assert bad_health.healthy is False
+    assert "authentication failed" in bad_health.detail.lower()
+
+    # Cancellation via aclose() mid-stream terminates cleanly without raising
+    auth_client = httpx.AsyncClient(
+        base_url="http://mock-vllm:8000",
+        headers={"Authorization": "Bearer test-vllm-secret-123"},
+        transport=httpx.MockTransport(auth_handler),
+    )
+    ok_adapter = VLLMAdapter(
+        "http://mock-vllm:8000", api_key="test-vllm-secret-123", client=auth_client
+    )
+    stream = ok_adapter.chat_stream(
+        GenerationRequest(
+            model="Qwen/Qwen2.5-72B-Instruct",
+            messages=[ChatMessage(role="user", content="Hello")],
+        )
+    )
+    first_chunk = await anext(stream)
+    assert first_chunk.delta == "Hi"
+    await stream.aclose()
+
+    # Registry seeds prod endpoints and syncs max_model_len from vLLM /v1/models
+    db_file = Path(tmp_path) / "vllm_reg.db"
+    settings = Settings(
+        environment="production",
+        database_url="postgresql+asyncpg://nira:prod_secret_123456@postgres:5432/nira_space",
+        redis_url="redis://:prod_redis_secret_123456@redis:6379/0",
+        minio_root_user="prod_minio_admin",
+        minio_root_password="prod_minio_secret_123456",
+        allowed_origins="https://nira.internal.local",
+        jwt_secret_key="prod_jwt_secret_key_with_sufficient_entropy_64chars_0001",
+        vllm_enabled=True,
+        vllm_api_key="test-vllm-secret-123",
+        vllm_prime_endpoint="http://vllm-prime:8000/v1",
+        vllm_code_endpoint="http://vllm-code:8001/v1",
+        vllm_vision_endpoint="http://vllm-vision:8002/v1",
+    )
+    engine, sf = create_engine_and_sessionmaker(f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        reg_mgr = AdapterManager(vllm_api_key=settings.vllm_api_key)
+        reg_mgr.register("vllm", lambda _ep: ok_adapter)
+        registry = ModelRegistryService(adapter_manager=reg_mgr, settings=settings)
+        async with sf() as db:
+            await registry.seed_from_active_profile(db)
+            await registry.check_health(db)
+            prime = await registry.get_model(db, "nira-prime")
+            assert prime.endpoint == "http://vllm-prime:8000/v1"
+            assert prime.runtime_available is True
+            assert prime.context_window == 16384  # synced down from 32768 to vLLM max_model_len
+            # Re-seeding updates endpoint cleanly if config changes
+            settings.vllm_prime_endpoint = "http://vllm-prime-v2:8000/v1"
+            await registry.seed_from_active_profile(db)
+            prime_updated = await registry.get_model(db, "nira-prime")
+            assert prime_updated.endpoint == "http://vllm-prime-v2:8000/v1"
+    finally:
+        await engine.dispose()
+

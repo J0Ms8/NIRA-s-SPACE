@@ -5,6 +5,13 @@ from pydantic import BaseModel, Field
 
 MetricProvenance = Literal["measured", "estimated", "unavailable"]
 ServiceStatus = Literal["healthy", "degraded", "unavailable"]
+ServiceCategory = Literal["core_infra", "inference_provider", "runtime_tool"]
+HealthScope = Literal[
+    "healthy",
+    "provider_degraded",
+    "infra_degraded",
+    "system_unavailable",
+]
 
 
 class MetricValue[T](BaseModel):
@@ -32,6 +39,8 @@ class ServiceProbeResult(BaseModel):
     source: MetricProvenance
     latency_ms: MetricValue[float]
     detail: str
+    required: bool = True
+    category: ServiceCategory = "core_infra"
     metadata: dict[str, str | int | float | bool | list[str]] = Field(default_factory=dict)
 
 
@@ -44,10 +53,13 @@ class QueueLaneInfo(BaseModel):
 
 class SystemHealthResponse(BaseModel):
     status: ServiceStatus
+    health_scope: HealthScope = "healthy"
     environment: str
     active_model_profile: str
     app_version: str
     observed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    required_services: list[str] = Field(default_factory=list)
+    optional_services: list[str] = Field(default_factory=list)
     host_resources: dict[str, MetricValue[float | int]]
     gpus: list[GpuDeviceTelemetry]
     gpu_probe_status: MetricProvenance

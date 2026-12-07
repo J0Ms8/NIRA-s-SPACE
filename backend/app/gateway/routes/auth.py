@@ -1,12 +1,13 @@
+import hmac
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
-from app.gateway.auth.dependencies import AuthActor, get_db, get_settings_dep
+from app.gateway.auth.dependencies import AuthActor, get_db, get_settings_dep, require_scopes
 from app.gateway.auth.schemas import (
     ApiKeyCreatedResponse,
     ApiKeySummaryResponse,
@@ -26,11 +27,21 @@ from app.gateway.auth.security import (
     sha256_hex,
     verify_password,
 )
-from app.gateway.middleware.rate_limit import enforce_rate_limit
+from app.gateway.middleware.rate_limit import enforce_auth_rate_limit, enforce_rate_limit
 from app.observability.audit import write_audit_log
 from app.storage.models import ApiKey, Session, User
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+
+_PRIVILEGED_API_KEY_SCOPES = {
+    "*",
+    "system:*",
+    "system:read",
+    "system:write",
+    "models:*",
+    "models:write",
+    "admin",
+}
 
 
 def _client_ip(request: Request) -> str | None:
@@ -75,19 +86,34 @@ async def _issue_session_tokens(
 async def register(
     payload: RegisterRequest,
     request: Request,
+    _auth_rl: None = Depends(enforce_auth_rate_limit),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings_dep),
 ) -> TokenResponse:
     normalized_email = payload.email.strip().lower()
+    if not settings.public_registration_enabled:
+        await write_audit_log(
+            db,
+            action="auth.register",
+            resource_type="user",
+            resource_id=normalized_email,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "public_registration_disabled"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Public registration is disabled in this environment",
+        )
+
     existing = await db.scalar(select(User).where(User.email == normalized_email))
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Email already registered"
         )
 
-    user_count = await db.scalar(select(func.count()).select_from(User))
-    assigned_role = "admin" if (user_count or 0) == 0 else "user"
-
+    # Public registration never grants administrator privileges.
+    assigned_role = "user"
     user = User(
         email=normalized_email,
         password_hash=hash_password(payload.password),
@@ -110,10 +136,96 @@ async def register(
     return await _issue_session_tokens(db=db, user=user, request=request, settings=settings)
 
 
+@router.post(
+    "/bootstrap-admin",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def bootstrap_admin(
+    payload: RegisterRequest,
+    request: Request,
+    x_bootstrap_token: str | None = Header(default=None, alias="X-Bootstrap-Token"),
+    _auth_rl: None = Depends(enforce_auth_rate_limit),
+    db: AsyncSession = Depends(get_db),
+    settings: Settings = Depends(get_settings_dep),
+) -> TokenResponse:
+    """Controlled initial administrator creation guarded by ADMIN_BOOTSTRAP_TOKEN."""
+    normalized_email = payload.email.strip().lower()
+    expected = (settings.admin_bootstrap_token or "").strip()
+    if not expected:
+        await write_audit_log(
+            db,
+            action="auth.bootstrap_admin",
+            resource_type="user",
+            resource_id=normalized_email,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "bootstrap_disabled"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin bootstrap endpoint is disabled (configure ADMIN_BOOTSTRAP_TOKEN)",
+        )
+
+    if not x_bootstrap_token or not hmac.compare_digest(x_bootstrap_token.strip(), expected):
+        await write_audit_log(
+            db,
+            action="auth.bootstrap_admin",
+            resource_type="user",
+            resource_id=normalized_email,
+            status="denied",
+            ip_address=_client_ip(request),
+            details={"reason": "invalid_bootstrap_token"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid bootstrap token",
+        )
+
+    admin_count = await db.scalar(
+        select(func.count()).select_from(User).where(User.role == "admin")
+    )
+    if (admin_count or 0) > 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An administrator account already exists",
+        )
+
+    existing = await db.scalar(select(User).where(User.email == normalized_email))
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Email already registered"
+        )
+
+    admin_user = User(
+        email=normalized_email,
+        password_hash=hash_password(payload.password),
+        role="admin",
+        is_active=True,
+    )
+    db.add(admin_user)
+    await db.flush()
+
+    await write_audit_log(
+        db,
+        action="auth.bootstrap_admin",
+        resource_type="user",
+        resource_id=str(admin_user.id),
+        status="success",
+        user_id=admin_user.id,
+        ip_address=_client_ip(request),
+        details={"method": "api"},
+    )
+    return await _issue_session_tokens(
+        db=db, user=admin_user, request=request, settings=settings
+    )
+
+
 @router.post("/login", response_model=TokenResponse)
 async def login(
     payload: LoginRequest,
     request: Request,
+    _auth_rl: None = Depends(enforce_auth_rate_limit),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings_dep),
 ) -> TokenResponse:
@@ -153,6 +265,7 @@ async def login(
 async def refresh_session(
     payload: RefreshRequest,
     request: Request,
+    _auth_rl: None = Depends(enforce_auth_rate_limit),
     db: AsyncSession = Depends(get_db),
     settings: Settings = Depends(get_settings_dep),
 ) -> TokenResponse:
@@ -246,8 +359,23 @@ async def create_api_key(
     payload: CreateApiKeyRequest,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
     db: AsyncSession = Depends(get_db),
 ) -> ApiKeyCreatedResponse:
+    cleaned_scopes = [s.strip().lower() for s in payload.scopes if s and s.strip()]
+    if not cleaned_scopes:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="API key must declare at least one scope",
+        )
+    if actor.role != "admin":
+        forbidden = [s for s in cleaned_scopes if s in _PRIVILEGED_API_KEY_SCOPES]
+        if forbidden:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Non-admin users cannot create API keys with scopes: {forbidden}",
+            )
+
     plaintext, prefix, key_hash = generate_api_key()
     expires_at = (
         datetime.now(UTC) + timedelta(days=payload.expires_in_days)
@@ -259,7 +387,7 @@ async def create_api_key(
         name=payload.name.strip(),
         key_prefix=prefix,
         key_hash=key_hash,
-        scopes=payload.scopes,
+        scopes=cleaned_scopes,
         rate_limit_rpm=payload.rate_limit_rpm,
         expires_at=expires_at,
     )
@@ -274,7 +402,7 @@ async def create_api_key(
         status="success",
         user_id=actor.user_id,
         ip_address=_client_ip(request),
-        details={"prefix": prefix, "scopes": payload.scopes},
+        details={"prefix": prefix, "scopes": cleaned_scopes},
     )
     return ApiKeyCreatedResponse(
         id=api_key.id,
@@ -291,6 +419,7 @@ async def create_api_key(
 @router.get("/api-keys", response_model=list[ApiKeySummaryResponse])
 async def list_api_keys(
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
     db: AsyncSession = Depends(get_db),
 ) -> list[ApiKeySummaryResponse]:
     stmt = (
@@ -320,6 +449,7 @@ async def revoke_api_key(
     key_id: uuid.UUID,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     api_key = await db.scalar(

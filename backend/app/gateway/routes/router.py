@@ -10,7 +10,7 @@ from app.core.router.schemas import (
     TaskAnalysis,
 )
 from app.core.router.service import NiraRouterService
-from app.gateway.auth.dependencies import AuthActor, get_db
+from app.gateway.auth.dependencies import AuthActor, get_db, require_scopes
 from app.gateway.middleware.rate_limit import enforce_rate_limit
 from app.storage.models import Conversation
 
@@ -38,6 +38,7 @@ async def _check_conversation_access(
 async def classify_request(
     payload: RouterClassifyRequest,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("router:invoke", "chat:invoke")),
     db: AsyncSession = Depends(get_db),
     nira_router: NiraRouterService = Depends(_get_router_service),
 ) -> TaskAnalysis:
@@ -60,6 +61,7 @@ async def classify_request(
 async def resolve_analysis(
     payload: RouterResolveRequest,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("router:invoke", "chat:invoke")),
     db: AsyncSession = Depends(get_db),
     nira_router: NiraRouterService = Depends(_get_router_service),
 ) -> RoutingDecision:
@@ -78,6 +80,7 @@ async def resolve_analysis(
 async def router_health(
     probe: bool = Query(default=False),
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("router:read", "models:read")),
     nira_router: NiraRouterService = Depends(_get_router_service),
 ) -> DecisionEngineHealth:
     _ = actor
@@ -88,6 +91,7 @@ async def router_health(
 async def preview_route(
     payload: RouterPreviewRequest,
     actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("router:invoke", "chat:invoke")),
     db: AsyncSession = Depends(get_db),
     nira_router: NiraRouterService = Depends(_get_router_service),
 ) -> RoutingDecision:

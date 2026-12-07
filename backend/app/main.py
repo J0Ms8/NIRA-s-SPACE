@@ -47,7 +47,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     redis_wrapper = RedisWrapper(cfg.redis_url)
     object_store = _build_object_store(cfg)
     rate_limiter = RateLimiter(backend=cfg.rate_limit_backend)
-    adapter_manager = AdapterManager()
+    adapter_manager = AdapterManager(
+        vllm_api_key=cfg.vllm_api_key,
+        vllm_timeout_seconds=cfg.vllm_timeout_seconds,
+    )
     model_registry = ModelRegistryService(adapter_manager=adapter_manager, settings=cfg)
     nira_router = NiraRouterService(
         registry=model_registry,
@@ -58,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         registry=model_registry,
         adapter_manager=adapter_manager,
         router=nira_router,
+        session_factory=session_factory,
     )
 
     @asynccontextmanager
@@ -86,8 +90,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title=cfg.app_name,
         version=cfg.app_version,
         description="Multimodal Multi-Model AI Hub & Intelligent Inference Platform",
-        openapi_url="/api/v1/openapi.json",
-        docs_url="/docs",
+        openapi_url="/api/v1/openapi.json" if cfg.api_docs_enabled else None,
+        docs_url="/docs" if cfg.api_docs_enabled else None,
+        redoc_url="/redoc" if cfg.api_docs_enabled else None,
         lifespan=lifespan,
     )
 

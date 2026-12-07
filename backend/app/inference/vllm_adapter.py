@@ -1,3 +1,4 @@
+import asyncio
 import json
 import time
 import uuid
@@ -85,6 +86,10 @@ class VLLMAdapter(InferenceAdapter):
             await self._client.aclose()
 
     def _raise_for_http_error(self, resp: httpx.Response, model_name: str | None = None) -> None:
+        if resp.status_code in (401, 403):
+            raise RuntimeUnavailableError(
+                f"vLLM authentication failed (HTTP {resp.status_code}): verify VLLM_API_KEY"
+            )
         if resp.status_code == 404:
             raise ModelNotFoundInRuntimeError(
                 f"vLLM model {model_name or ''} not found: {resp.text[:300]}".strip()
@@ -119,6 +124,19 @@ class VLLMAdapter(InferenceAdapter):
         try:
             health_resp = await self._client.get("/health", timeout=3.0)
             elapsed = round((time.perf_counter() - start) * 1000, 2)
+            if health_resp.status_code in (401, 403):
+                return RuntimeHealth(
+                    runtime=self.runtime,
+                    endpoint=self.endpoint,
+                    healthy=False,
+                    status="unavailable",
+                    source="measured",
+                    latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+                    detail=(
+                        "vLLM authentication failed on /health "
+                        f"(HTTP {health_resp.status_code})"
+                    ),
+                )
             if health_resp.status_code >= 400:
                 return RuntimeHealth(
                     runtime=self.runtime,
@@ -130,6 +148,19 @@ class VLLMAdapter(InferenceAdapter):
                     detail=f"vLLM /health returned HTTP {health_resp.status_code}",
                 )
             models_resp = await self._client.get("/v1/models", timeout=3.0)
+            if models_resp.status_code in (401, 403):
+                return RuntimeHealth(
+                    runtime=self.runtime,
+                    endpoint=self.endpoint,
+                    healthy=False,
+                    status="unavailable",
+                    source="measured",
+                    latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+                    detail=(
+                        "vLLM authentication failed on /v1/models "
+                        f"(HTTP {models_resp.status_code})"
+                    ),
+                )
             available: list[str] = []
             if models_resp.status_code == 200:
                 available = [
@@ -245,6 +276,8 @@ class VLLMAdapter(InferenceAdapter):
             "prompt": request.prompt,
             "stream": stream,
         }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
         if request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.top_p is not None:
@@ -290,11 +323,44 @@ class VLLMAdapter(InferenceAdapter):
             ),
         )
 
+    @staticmethod
+    def _build_stream_done_chunk(
+        *,
+        req_id: str,
+        model: str,
+        runtime: str,
+        start: float,
+        first_token_ms: float | None,
+        finish_reason: str | None,
+        usage: TokenUsage,
+    ) -> StreamChunk:
+        total_ms = round((time.perf_counter() - start) * 1000, 2)
+        return StreamChunk(
+            id=req_id,
+            model=model,
+            runtime=runtime,
+            delta="",
+            done=True,
+            finish_reason=finish_reason or "stop",
+            metrics=InferenceMetrics(
+                total_latency_ms=MetricValue[float](value=total_ms, unit="ms", source="measured"),
+                ttft_ms=MetricValue[float](
+                    value=first_token_ms if first_token_ms is not None else total_ms,
+                    unit="ms",
+                    source="measured",
+                ),
+                usage=usage,
+            ),
+        )
+
     async def generate_stream(self, request: GenerationRequest) -> AsyncIterator[StreamChunk]:
         payload = self._build_completions_payload(request, stream=True)
         req_id = f"vllm-gen-{uuid.uuid4().hex[:12]}"
         start = time.perf_counter()
         first_token_ms: float | None = None
+        last_finish_reason: str | None = None
+        last_usage: TokenUsage = TokenUsage(source="unavailable")
+        sent_done = False
         try:
             async with self._client.stream(
                 "POST", "/v1/completions", json=payload, timeout=request.timeout_seconds
@@ -303,36 +369,38 @@ class VLLMAdapter(InferenceAdapter):
                     await resp.aread()
                     self._raise_for_http_error(resp, model_name=request.model)
                 async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
+                    if not line or line.startswith(":") or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
                     if raw_data == "[DONE]":
-                        total_ms = round((time.perf_counter() - start) * 1000, 2)
-                        yield StreamChunk(
-                            id=req_id,
+                        sent_done = True
+                        yield self._build_stream_done_chunk(
+                            req_id=req_id,
                             model=request.model,
                             runtime=self.runtime,
-                            delta="",
-                            done=True,
-                            finish_reason="stop",
-                            metrics=InferenceMetrics(
-                                total_latency_ms=MetricValue[float](
-                                    value=total_ms, unit="ms", source="measured"
-                                ),
-                                ttft_ms=MetricValue[float](
-                                    value=first_token_ms
-                                    if first_token_ms is not None
-                                    else total_ms,
-                                    unit="ms",
-                                    source="measured",
-                                ),
-                                usage=TokenUsage(source="unavailable"),
-                            ),
+                            start=start,
+                            first_token_ms=first_token_ms,
+                            finish_reason=last_finish_reason,
+                            usage=last_usage,
                         )
                         return
-                    data = json.loads(raw_data)
-                    choice = (data.get("choices") or [{}])[0]
+                    try:
+                        data = json.loads(raw_data)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeUnavailableError(
+                            "Malformed SSE JSON payload from vLLM"
+                        ) from exc
+                    if isinstance(data, dict) and data.get("error"):
+                        raise RuntimeUnavailableError(f"vLLM stream error: {data['error']}")
+                    if isinstance(data, dict) and data.get("usage"):
+                        last_usage = self._parse_usage(data["usage"])
+                    choices = data.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
                     delta = choice.get("text", "")
+                    if choice.get("finish_reason"):
+                        last_finish_reason = choice["finish_reason"]
                     if delta and first_token_ms is None:
                         first_token_ms = round((time.perf_counter() - start) * 1000, 2)
                     yield StreamChunk(
@@ -343,6 +411,18 @@ class VLLMAdapter(InferenceAdapter):
                         done=False,
                         finish_reason=choice.get("finish_reason"),
                     )
+            if not sent_done and last_finish_reason is not None:
+                yield self._build_stream_done_chunk(
+                    req_id=req_id,
+                    model=request.model,
+                    runtime=self.runtime,
+                    start=start,
+                    first_token_ms=first_token_ms,
+                    finish_reason=last_finish_reason,
+                    usage=last_usage,
+                )
+        except asyncio.CancelledError:
+            raise
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"vLLM stream timed out: {exc}") from exc
         except httpx.RequestError as exc:
@@ -392,6 +472,7 @@ class VLLMAdapter(InferenceAdapter):
         first_token_ms: float | None = None
         last_finish_reason: str | None = None
         last_usage: TokenUsage = TokenUsage(source="unavailable")
+        sent_done = False
         try:
             async with self._client.stream(
                 "POST", "/v1/chat/completions", json=payload, timeout=request.timeout_seconds
@@ -400,35 +481,30 @@ class VLLMAdapter(InferenceAdapter):
                     await resp.aread()
                     self._raise_for_http_error(resp, model_name=request.model)
                 async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
+                    if not line or line.startswith(":") or not line.startswith("data:"):
                         continue
                     raw_data = line[5:].strip()
                     if raw_data == "[DONE]":
-                        total_ms = round((time.perf_counter() - start) * 1000, 2)
-                        yield StreamChunk(
-                            id=req_id,
+                        sent_done = True
+                        yield self._build_stream_done_chunk(
+                            req_id=req_id,
                             model=request.model,
                             runtime=self.runtime,
-                            delta="",
-                            done=True,
-                            finish_reason=last_finish_reason or "stop",
-                            metrics=InferenceMetrics(
-                                total_latency_ms=MetricValue[float](
-                                    value=total_ms, unit="ms", source="measured"
-                                ),
-                                ttft_ms=MetricValue[float](
-                                    value=first_token_ms
-                                    if first_token_ms is not None
-                                    else total_ms,
-                                    unit="ms",
-                                    source="measured",
-                                ),
-                                usage=last_usage,
-                            ),
+                            start=start,
+                            first_token_ms=first_token_ms,
+                            finish_reason=last_finish_reason,
+                            usage=last_usage,
                         )
                         return
-                    data = json.loads(raw_data)
-                    if "usage" in data and data["usage"]:
+                    try:
+                        data = json.loads(raw_data)
+                    except json.JSONDecodeError as exc:
+                        raise RuntimeUnavailableError(
+                            "Malformed SSE JSON payload from vLLM"
+                        ) from exc
+                    if isinstance(data, dict) and data.get("error"):
+                        raise RuntimeUnavailableError(f"vLLM stream error: {data['error']}")
+                    if isinstance(data, dict) and data.get("usage"):
                         last_usage = self._parse_usage(data["usage"])
                     choices = data.get("choices") or []
                     if not choices:
@@ -450,6 +526,18 @@ class VLLMAdapter(InferenceAdapter):
                         finish_reason=choice.get("finish_reason"),
                         tool_calls=tool_calls,
                     )
+            if not sent_done and last_finish_reason is not None:
+                yield self._build_stream_done_chunk(
+                    req_id=req_id,
+                    model=request.model,
+                    runtime=self.runtime,
+                    start=start,
+                    first_token_ms=first_token_ms,
+                    finish_reason=last_finish_reason,
+                    usage=last_usage,
+                )
+        except asyncio.CancelledError:
+            raise
         except httpx.TimeoutException as exc:
             raise InferenceTimeoutError(f"vLLM chat stream timed out: {exc}") from exc
         except httpx.RequestError as exc:

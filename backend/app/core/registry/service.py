@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -31,11 +32,26 @@ logger = logging.getLogger("nira.registry")
 
 def _resolve_endpoint_placeholders(raw: str, settings: Settings) -> str:
     resolved = raw.replace("${OLLAMA_BASE_URL}", settings.ollama_base_url)
-    for key in ("VLLM_PRIME_ENDPOINT", "VLLM_CODE_ENDPOINT", "VLLM_VISION_ENDPOINT"):
+    explicit_map = {
+        "VLLM_PRIME_ENDPOINT": (
+            settings.vllm_prime_endpoint or os.getenv("VLLM_PRIME_ENDPOINT", "")
+        ),
+        "VLLM_CODE_ENDPOINT": (
+            settings.vllm_code_endpoint or os.getenv("VLLM_CODE_ENDPOINT", "")
+        ),
+        "VLLM_VISION_ENDPOINT": (
+            settings.vllm_vision_endpoint or os.getenv("VLLM_VISION_ENDPOINT", "")
+        ),
+    }
+    for key, val in explicit_map.items():
         placeholder = f"${{{key}}}"
         if placeholder in resolved:
-            resolved = resolved.replace(placeholder, os.getenv(key, ""))
-    return resolved
+            resolved = resolved.replace(placeholder, val)
+    return re.sub(
+        r"\$\{(VLLM_[A-Z0-9_]+)\}",
+        lambda match: os.getenv(match.group(1), ""),
+        resolved,
+    )
 
 
 def orm_to_public(row: ModelRecordORM) -> ModelPublicResponse:
@@ -108,21 +124,38 @@ class ModelRegistryService:
         if not config_path.exists():
             return 0
         profiles_file = load_model_profiles(config_path)
-        profile_name = (
-            self.settings.dev_model_profile
-            if self.settings.environment != "production"
-            else next(iter(profiles_file.profiles.keys()), "")
-        )
+        profile_name = self.settings.active_model_profile
         profile = profiles_file.profiles.get(profile_name)
+        if not profile and self.settings.environment == "production":
+            profile_name = next(iter(profiles_file.profiles.keys()), "")
+            profile = profiles_file.profiles.get(profile_name)
         if not profile:
             return 0
 
         inserted = 0
         for entry in profile.models:
+            endpoint = _resolve_endpoint_placeholders(entry.endpoint, self.settings)
             existing = await db.get(ModelRecordORM, entry.id)
             if existing is not None:
+                existing.name = entry.name
+                existing.description = entry.description
+                existing.provider = entry.provider
+                existing.runtime = entry.runtime
+                existing.runtime_model_id = entry.runtime_model_id
+                existing.endpoint = endpoint
+                existing.modalities = entry.modalities.model_dump()
+                existing.capabilities = list(entry.capabilities)
+                existing.estimated_size_gb = entry.estimated_size_gb
+                existing.estimated_vram_gb = entry.estimated_vram_gb
+                existing.quantization = entry.quantization
+                existing.gpu_assignment = entry.gpu_assignment.model_dump()
+                existing.residency_policy = entry.residency_policy
+                existing.priority = entry.priority
+                existing.context_window = entry.context_window
+                existing.max_concurrency = entry.max_concurrency
+                existing.experimental_local = entry.experimental_local
+                existing.inference_config = dict(entry.inference_config)
                 continue
-            endpoint = _resolve_endpoint_placeholders(entry.endpoint, self.settings)
             row = ModelRecordORM(
                 id=entry.id,
                 name=entry.name,
@@ -347,8 +380,8 @@ class ModelRegistryService:
             else:
                 row.status = "unavailable"
 
-            # Verify measured capabilities from Ollama /api/show when available
-            if in_runtime and row.runtime == "ollama":
+            # Sync runtime metadata when available (Ollama /api/show, vLLM /v1/models)
+            if in_runtime and row.runtime in ("ollama", "vllm"):
                 try:
                     adapter = self.adapter_manager.get_adapter(row.runtime, row.endpoint)
                     info = await adapter.get_model_info(row.runtime_model_id)
@@ -361,7 +394,7 @@ class ModelRegistryService:
                             row.capabilities, info.capabilities
                         )
                 except Exception as exc:
-                    logger.debug("Skipping /api/show sync for %s: %s", row.id, exc)
+                    logger.debug("Skipping runtime metadata sync for %s: %s", row.id, exc)
 
         await db.flush()
 

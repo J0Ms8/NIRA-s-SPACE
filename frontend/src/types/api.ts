@@ -26,6 +26,8 @@ export interface ServiceProbeResult {
   source: MetricProvenance;
   latency_ms: MetricValue<number>;
   detail: string;
+  required?: boolean;
+  category?: "core_infra" | "inference_provider" | "runtime_tool";
   metadata: Record<string, string | number | boolean | string[]>;
 }
 
@@ -38,10 +40,13 @@ export interface QueueLaneInfo {
 
 export interface SystemHealthResponse {
   status: ServiceStatus;
+  health_scope?: "healthy" | "provider_degraded" | "infra_degraded" | "system_unavailable";
   environment: string;
   active_model_profile: string;
   app_version: string;
   observed_at: string;
+  required_services?: string[];
+  optional_services?: string[];
   host_resources: Record<string, MetricValue<number>>;
   gpus: GpuDeviceTelemetry[];
   gpu_probe_status: MetricProvenance;

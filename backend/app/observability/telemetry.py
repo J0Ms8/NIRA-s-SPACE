@@ -12,10 +12,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.config.settings import Settings
 from app.observability.schemas import (
     GpuDeviceTelemetry,
+    HealthScope,
     MetricProvenance,
     MetricValue,
     QueueLaneInfo,
     ServiceProbeResult,
+    ServiceStatus,
     SystemHealthResponse,
 )
 from app.storage.object_store import ObjectStore
@@ -155,6 +157,8 @@ async def probe_postgres(engine: AsyncEngine) -> ServiceProbeResult:
             source="measured",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail="Database connection verified",
+            required=True,
+            category="core_infra",
             metadata={"dialect": engine.dialect.name, "pgvector_enabled": has_pgvector},
         )
     except Exception as exc:
@@ -165,6 +169,8 @@ async def probe_postgres(engine: AsyncEngine) -> ServiceProbeResult:
             source="unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail=f"PostgreSQL probe failed: {exc}",
+            required=True,
+            category="core_infra",
         )
 
 
@@ -180,6 +186,8 @@ async def probe_redis(redis_wrapper: RedisWrapper) -> ServiceProbeResult:
                 source="measured",
                 latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
                 detail="Redis PING succeeded",
+                required=True,
+                category="core_infra",
             )
         return ServiceProbeResult(
             name="redis",
@@ -187,6 +195,8 @@ async def probe_redis(redis_wrapper: RedisWrapper) -> ServiceProbeResult:
             source="unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail="Redis PING returned false",
+            required=True,
+            category="core_infra",
         )
     except Exception as exc:
         elapsed = round((time.perf_counter() - start) * 1000, 2)
@@ -196,6 +206,8 @@ async def probe_redis(redis_wrapper: RedisWrapper) -> ServiceProbeResult:
             source="unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail=f"Redis probe failed: {exc}",
+            required=True,
+            category="core_infra",
         )
 
 
@@ -210,6 +222,8 @@ async def probe_object_store(object_store: ObjectStore) -> ServiceProbeResult:
             source="measured" if info.get("healthy") else "unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail=str(info.get("detail", "Object store probe")),
+            required=True,
+            category="core_infra",
             metadata={k: v for k, v in info.items() if k not in ("healthy", "detail")},
         )
     except Exception as exc:
@@ -220,17 +234,25 @@ async def probe_object_store(object_store: ObjectStore) -> ServiceProbeResult:
             source="unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail=f"Object storage probe failed: {exc}",
+            required=True,
+            category="core_infra",
         )
 
 
-async def probe_ollama(ollama_base_url: str) -> ServiceProbeResult:
+async def probe_ollama(ollama_base_url: str, *, required: bool = True) -> ServiceProbeResult:
     if not ollama_base_url:
         return ServiceProbeResult(
             name="ollama",
             status="unavailable",
             source="unavailable",
             latency_ms=MetricValue[float](value=None, unit="ms", source="unavailable"),
-            detail="OLLAMA_BASE_URL not configured",
+            detail=(
+                "Ollama not configured (optional for active vLLM profile)"
+                if not required
+                else "OLLAMA_BASE_URL not configured"
+            ),
+            required=required,
+            category="inference_provider",
         )
     start = time.perf_counter()
     try:
@@ -249,6 +271,8 @@ async def probe_ollama(ollama_base_url: str) -> ServiceProbeResult:
                     if models
                     else "Ollama reachable with 0 downloaded models"
                 ),
+                required=required,
+                category="inference_provider",
                 metadata={"model_count": len(models), "models": models[:25]},
             )
     except Exception as exc:
@@ -259,6 +283,79 @@ async def probe_ollama(ollama_base_url: str) -> ServiceProbeResult:
             source="unavailable",
             latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
             detail=f"Ollama unreachable at {ollama_base_url}: {exc}",
+            required=required,
+            category="inference_provider",
+        )
+
+
+async def probe_vllm_endpoint(
+    name: str,
+    endpoint: str,
+    *,
+    api_key: str | None = None,
+    required: bool = True,
+) -> ServiceProbeResult:
+    base = endpoint.strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    start = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(base_url=base, headers=headers, timeout=2.5) as client:
+            health_resp = await client.get("/health")
+            elapsed = round((time.perf_counter() - start) * 1000, 2)
+            if health_resp.status_code >= 400:
+                return ServiceProbeResult(
+                    name=name,
+                    status="unavailable",
+                    source="measured",
+                    latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+                    detail=f"vLLM /health returned HTTP {health_resp.status_code}",
+                    required=required,
+                    category="inference_provider",
+                )
+            models_resp = await client.get("/v1/models")
+            if models_resp.status_code in (401, 403):
+                return ServiceProbeResult(
+                    name=name,
+                    status="unavailable",
+                    source="measured",
+                    latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+                    detail=(
+                        "vLLM authentication failed on /v1/models "
+                        f"(HTTP {models_resp.status_code})"
+                    ),
+                    required=required,
+                    category="inference_provider",
+                )
+            models: list[str] = []
+            if models_resp.status_code == 200:
+                raw_data = models_resp.json().get("data", [])
+                models = [m.get("id", "") for m in raw_data if m.get("id")]
+            return ServiceProbeResult(
+                name=name,
+                status="healthy" if models else "degraded",
+                source="measured",
+                latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+                detail=(
+                    f"vLLM reachable ({len(models)} served models)"
+                    if models
+                    else "vLLM /health OK with 0 served models"
+                ),
+                required=required,
+                category="inference_provider",
+                metadata={"model_count": len(models), "models": models[:25]},
+            )
+    except Exception as exc:
+        elapsed = round((time.perf_counter() - start) * 1000, 2)
+        return ServiceProbeResult(
+            name=name,
+            status="unavailable",
+            source="unavailable",
+            latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+            detail=f"vLLM unreachable: {exc}",
+            required=required,
+            category="inference_provider",
         )
 
 
@@ -271,6 +368,8 @@ def probe_ffmpeg() -> ServiceProbeResult:
             source="measured",
             latency_ms=MetricValue[float](value=0.0, unit="ms", source="measured"),
             detail="ffmpeg binary available",
+            required=False,
+            category="runtime_tool",
             metadata={"path": ffmpeg_path},
         )
     return ServiceProbeResult(
@@ -279,6 +378,8 @@ def probe_ffmpeg() -> ServiceProbeResult:
         source="unavailable",
         latency_ms=MetricValue[float](value=None, unit="ms", source="unavailable"),
         detail="ffmpeg binary not installed in current host/container",
+        required=False,
+        category="runtime_tool",
     )
 
 
@@ -312,45 +413,90 @@ async def collect_queue_lanes(redis_wrapper: RedisWrapper) -> list[QueueLaneInfo
     ]
 
 
+def _summarize_overall_health(
+    services: dict[str, ServiceProbeResult],
+) -> tuple[ServiceStatus, HealthScope]:
+    required = [svc for svc in services.values() if svc.required]
+    core_infra = [svc for svc in required if svc.category == "core_infra"]
+    providers = [svc for svc in required if svc.category == "inference_provider"]
+
+    if core_infra and all(svc.status == "unavailable" for svc in core_infra):
+        return "unavailable", "system_unavailable"
+    if any(svc.status != "healthy" for svc in core_infra):
+        return "degraded", "infra_degraded"
+    if any(svc.status != "healthy" for svc in providers):
+        return "degraded", "provider_degraded"
+    return "healthy", "healthy"
+
+
 async def build_system_health(
     settings: Settings,
     engine: AsyncEngine,
     redis_wrapper: RedisWrapper,
     object_store: ObjectStore,
 ) -> SystemHealthResponse:
-    pg_res, redis_res, obj_res, ollama_res, queue_lanes = await asyncio.gather(
+    ollama_required = not settings.vllm_enabled
+    vllm_targets = settings.vllm_endpoints if settings.vllm_enabled else {}
+
+    vllm_coros = [
+        probe_vllm_endpoint(
+            name,
+            endpoint,
+            api_key=settings.vllm_api_key,
+            required=True,
+        )
+        for name, endpoint in vllm_targets.items()
+    ]
+
+    pg_res, redis_res, obj_res, ollama_res, queue_lanes, *vllm_results = await asyncio.gather(
         probe_postgres(engine),
         probe_redis(redis_wrapper),
         probe_object_store(object_store),
-        probe_ollama(settings.ollama_base_url),
+        probe_ollama(settings.ollama_base_url, required=ollama_required),
         collect_queue_lanes(redis_wrapper),
+        *vllm_coros,
     )
     ffmpeg_res = probe_ffmpeg()
     gpus, gpu_status, gpu_note = probe_local_gpus()
 
-    core_infra = (pg_res.status, redis_res.status, obj_res.status)
-    if all(s == "healthy" for s in core_infra):
-        overall = "healthy" if ollama_res.status == "healthy" else "degraded"
-    elif any(s == "healthy" for s in core_infra):
-        overall = "degraded"
-    else:
-        overall = "unavailable"
+    services: dict[str, ServiceProbeResult] = {
+        "postgresql": pg_res,
+        "redis": redis_res,
+        "object_storage": obj_res,
+        "ollama": ollama_res,
+        "ffmpeg": ffmpeg_res,
+    }
+    if settings.vllm_enabled:
+        if vllm_results:
+            for probe in vllm_results:
+                services[probe.name] = probe
+        else:
+            services["vllm"] = ServiceProbeResult(
+                name="vllm",
+                status="unavailable",
+                source="unavailable",
+                latency_ms=MetricValue[float](value=None, unit="ms", source="unavailable"),
+                detail="VLLM_ENABLED=true but no VLLM_*_ENDPOINT configured",
+                required=True,
+                category="inference_provider",
+            )
+
+    overall, scope = _summarize_overall_health(services)
+    required_services = [name for name, svc in services.items() if svc.required]
+    optional_services = [name for name, svc in services.items() if not svc.required]
 
     return SystemHealthResponse(
         status=overall,
+        health_scope=scope,
         environment=settings.environment,
-        active_model_profile=settings.dev_model_profile,
+        active_model_profile=settings.active_model_profile,
         app_version=settings.app_version,
+        required_services=required_services,
+        optional_services=optional_services,
         host_resources=collect_host_resources(),
         gpus=gpus,
         gpu_probe_status=gpu_status,
         gpu_probe_note=gpu_note,
-        services={
-            "postgresql": pg_res,
-            "redis": redis_res,
-            "object_storage": obj_res,
-            "ollama": ollama_res,
-            "ffmpeg": ffmpeg_res,
-        },
+        services=services,
         queue_lanes=queue_lanes,
     )

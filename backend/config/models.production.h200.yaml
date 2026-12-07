@@ -2,9 +2,10 @@
 # NIRA SPACE — Production Model Topology (2x NVIDIA H200 141GB HBM3e + NVLink)
 # DO NOT RUN ON LAPTOP HARDWARE.
 # Memory model:
-#   - 2 independent GPUs of 141 GB HBM3e each (NOT unified 282 GB flat memory)
-#   - Allows independent per-GPU models (device_ids: [0] or [1])
-#   - Allows Tensor Parallelism across both GPUs via NVLink (device_ids: [0, 1], tp=2)
+#   - 2 independent GPUs of 141.0 GB HBM3e each (NOT unified 282 GB flat memory)
+#   - Concurrent vLLM processes reserve fixed fractions via --gpu-memory-utilization
+#   - Sum of always_resident utilizations per GPU must remain <= 0.90 to leave
+#     headroom for CUDA context, PyTorch allocator, NCCL buffers, and fragmentation
 # ==============================================================================
 
 environment: production
@@ -14,14 +15,118 @@ hardware_constraints:
   vram_per_gpu_gb: 141.0
   nvlink_interconnect: true
   unified_memory_assumed: false
+  max_combined_gpu_utilization: 0.90
+  safety_headroom_gb_per_gpu: 14.0
 
 profiles:
   prod-h200-dual:
-    description: "Production H200 cluster with TP=2 NVLink flagship + per-GPU specialists"
+    description: "Production H200 cluster with simultaneous FP8 TP=2 flagship + per-GPU FP8 specialists"
     models:
       - id: "nira-prime"
         name: "NIRA Prime"
-        description: "Flagship reasoning & tool-orchestrating agent distributed across 2x H200 via NVLink"
+        description: "Flagship reasoning & tool-orchestrating agent distributed across 2x H200 via NVLink (FP8)"
+        provider: "vllm"
+        runtime: "vllm"
+        runtime_model_id: "Qwen/Qwen2.5-72B-Instruct"
+        endpoint: "${VLLM_PRIME_ENDPOINT}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "streaming", "tool_calling", "reasoning", "agent", "json_mode"]
+        estimated_size_gb: 73.5
+        estimated_vram_gb: 135.0
+        quantization: "FP8"
+        gpu_assignment:
+          device_ids: [0, 1]
+          tensor_parallel_size: 2
+          nvlink_required: true
+          max_vram_gb: 70.0
+        residency_policy: "always_resident"
+        status: "unavailable"
+        priority: 100
+        context_window: 32768
+        max_concurrency: 16
+        experimental_local: false
+        inference_config:
+          quantization: "fp8"
+          gpu_memory_utilization: 0.48
+          kv_cache_gb_per_seq: 1.0
+          max_num_seqs: 16
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 6.0
+
+      - id: "nira-code"
+        name: "NIRA Code"
+        description: "Dedicated coding specialist pinned to GPU 0 (FP8)"
+        provider: "vllm"
+        runtime: "vllm"
+        runtime_model_id: "Qwen/Qwen2.5-Coder-32B-Instruct"
+        endpoint: "${VLLM_CODE_ENDPOINT}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "code", "streaming", "tool_calling"]
+        estimated_size_gb: 33.5
+        estimated_vram_gb: 53.5
+        quantization: "FP8"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 56.0
+        residency_policy: "always_resident"
+        status: "unavailable"
+        priority: 85
+        context_window: 32768
+        max_concurrency: 12
+        experimental_local: false
+        inference_config:
+          quantization: "fp8"
+          gpu_memory_utilization: 0.38
+          kv_cache_gb_per_seq: 0.6
+          max_num_seqs: 12
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 4.5
+
+      - id: "nira-vision"
+        name: "NIRA Vision"
+        description: "Multimodal VLM specialist pinned to GPU 1 (FP8)"
+        provider: "vllm"
+        runtime: "vllm"
+        runtime_model_id: "Qwen/Qwen2.5-VL-32B-Instruct"
+        endpoint: "${VLLM_VISION_ENDPOINT}"
+        modalities:
+          input: ["text", "image"]
+          output: ["text"]
+        capabilities: ["text", "vision", "ocr", "streaming"]
+        estimated_size_gb: 35.0
+        estimated_vram_gb: 53.5
+        quantization: "FP8"
+        gpu_assignment:
+          device_ids: [1]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 56.0
+        residency_policy: "always_resident"
+        status: "unavailable"
+        priority: 80
+        context_window: 16384
+        max_concurrency: 8
+        experimental_local: false
+        inference_config:
+          quantization: "fp8"
+          gpu_memory_utilization: 0.38
+          kv_cache_gb_per_seq: 0.7
+          max_num_seqs: 8
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 6.0
+
+  prod-h200-bf16-sequential:
+    description: "Alternative BF16-only profile: 72B TP=2 exclusive OR 32B Coder/Vision pair (cannot co-reside simultaneously with 72B BF16)"
+    models:
+      - id: "nira-prime"
+        name: "NIRA Prime (BF16)"
+        description: "Unquantized BF16 flagship distributed across 2x H200 via NVLink (exclusive GPU residency)"
         provider: "vllm"
         runtime: "vllm"
         runtime_model_id: "Qwen/Qwen2.5-72B-Instruct"
@@ -31,7 +136,7 @@ profiles:
           output: ["text"]
         capabilities: ["text", "streaming", "tool_calling", "reasoning", "agent", "json_mode"]
         estimated_size_gb: 145.0
-        estimated_vram_gb: 180.0
+        estimated_vram_gb: 239.0
         quantization: "BF16"
         gpu_assignment:
           device_ids: [0, 1]
@@ -42,15 +147,19 @@ profiles:
         status: "unavailable"
         priority: 100
         context_window: 65536
-        max_concurrency: 32
+        max_concurrency: 24
         experimental_local: false
         inference_config:
-          gpu_memory_utilization: 0.65
-          kv_cache_gb_per_seq: 1.1
+          quantization: "bfloat16"
+          gpu_memory_utilization: 0.85
+          kv_cache_gb_per_seq: 1.5
+          max_num_seqs: 24
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 8.0
 
       - id: "nira-code"
-        name: "NIRA Code"
-        description: "Dedicated coding specialist pinned to GPU 0"
+        name: "NIRA Code (BF16)"
+        description: "Unquantized BF16 coding specialist on GPU 0 (sequential mode when nira-prime BF16 is stopped)"
         provider: "vllm"
         runtime: "vllm"
         runtime_model_id: "Qwen/Qwen2.5-Coder-32B-Instruct"
@@ -60,26 +169,30 @@ profiles:
           output: ["text"]
         capabilities: ["text", "code", "streaming", "tool_calling"]
         estimated_size_gb: 65.0
-        estimated_vram_gb: 78.0
+        estimated_vram_gb: 98.5
         quantization: "BF16"
         gpu_assignment:
           device_ids: [0]
           tensor_parallel_size: 1
           nvlink_required: false
-          max_vram_gb: 141.0
-        residency_policy: "always_resident"
+          max_vram_gb: 100.0
+        residency_policy: "resident_on_demand"
         status: "unavailable"
         priority: 85
         context_window: 32768
-        max_concurrency: 24
+        max_concurrency: 16
         experimental_local: false
         inference_config:
-          gpu_memory_utilization: 0.30
-          kv_cache_gb_per_seq: 0.6
+          quantization: "bfloat16"
+          gpu_memory_utilization: 0.70
+          kv_cache_gb_per_seq: 0.8
+          max_num_seqs: 16
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 6.0
 
       - id: "nira-vision"
-        name: "NIRA Vision"
-        description: "Multimodal VLM specialist pinned to GPU 1"
+        name: "NIRA Vision (BF16)"
+        description: "Unquantized BF16 VLM specialist on GPU 1 (sequential mode when nira-prime BF16 is stopped)"
         provider: "vllm"
         runtime: "vllm"
         runtime_model_id: "Qwen/Qwen2.5-VL-32B-Instruct"
@@ -89,19 +202,23 @@ profiles:
           output: ["text"]
         capabilities: ["text", "vision", "ocr", "streaming"]
         estimated_size_gb: 66.0
-        estimated_vram_gb: 80.0
+        estimated_vram_gb: 98.5
         quantization: "BF16"
         gpu_assignment:
           device_ids: [1]
           tensor_parallel_size: 1
           nvlink_required: false
-          max_vram_gb: 141.0
-        residency_policy: "always_resident"
+          max_vram_gb: 100.0
+        residency_policy: "resident_on_demand"
         status: "unavailable"
         priority: 80
         context_window: 16384
-        max_concurrency: 16
+        max_concurrency: 12
         experimental_local: false
         inference_config:
-          gpu_memory_utilization: 0.30
-          kv_cache_gb_per_seq: 0.7
+          quantization: "bfloat16"
+          gpu_memory_utilization: 0.70
+          kv_cache_gb_per_seq: 0.9
+          max_num_seqs: 12
+          enable_prefix_caching: true
+          runtime_overhead_gb_per_gpu: 6.0
