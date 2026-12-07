@@ -1,6 +1,6 @@
 # NIRA SPACE — Final Local Integration Gate Report (Docker Desktop)
 
-- **Rama evaluada:** `migration/pre-h200` (actualizada tras correcciones autorizadas a los Hallazgos #1–#4)
+- **Rama evaluada:** `migration/pre-h200` (`d16253f`, integrada en `main` mediante commit de merge `20a48d5`)
 - **Fecha de última validación:** 2026-12-06 / 2026-12-07 UTC
 - **Entorno ejecutado:** Windows 11 + Docker Desktop v28.3.0 (`nira-space-dev`) + Ollama nativo en host (`22` modelos locales)
 - **Integridad:** `legacy/main.py` y `backend/app/core/registry/service.py` (Hallazgo #5) permanecen intactos (`git diff` vacío).
@@ -9,7 +9,7 @@
 
 ## Veredicto del Gate
 
-> **APROBADO PARA MERGE A `main` Y MIGRACIÓN AL SERVIDOR H200 (CON VALIDACIONES SERVER-SIDE PENDIENTES)**
+> **MERGED EN `main` (`20a48d5`) — LISTO PARA DESPLIEGUE CONTROLADO EN SERVIDOR H200 (CON VALIDACIONES SERVER-SIDE PENDIENTES)**
 
 Los **4 hallazgos bloqueantes (#1–#4)** identificados en la primera pasada del Gate quedaron **corregidos y verificados en vivo** sobre contenedores Docker reales, PostgreSQL real (`pgvector`), Redis real, MinIO real, Uvicorn/Starlette real, Next.js standalone y Ollama host. Detalle completo de los fixes antes/después en [FINAL_GATE_REMEDIATION_REPORT.md](FINAL_GATE_REMEDIATION_REPORT.md).
 

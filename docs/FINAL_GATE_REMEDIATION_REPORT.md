@@ -1,6 +1,6 @@
 # NIRA SPACE — Final Gate Remediation Report (#1, #2, #3, #4)
 
-- **Rama:** `migration/pre-h200` (sobre commit `4a3a557`, sin merge a `main`)
+- **Rama:** `migration/pre-h200` (`d16253f`, integrada en `main` mediante commit de merge `20a48d5`)
 - **Alcance autorizado:** Exclusivamente Hallazgos #1, #2, #3 y #4 de [FINAL_LOCAL_INTEGRATION_REPORT.md](FINAL_LOCAL_INTEGRATION_REPORT.md).
 - **Alcance excluido respetado:** `backend/app/core/registry/service.py` (Hallazgo #5) y `legacy/main.py` no fueron modificados (`git diff` vacío). No se inició Fase 4 (NIRA Scheduler) ni fases posteriores.
 
@@ -76,4 +76,23 @@
 2. **Chrome DevTools MCP:** no se ejecutó recorrido visual interactivo en Chrome porque `DevToolsActivePort` no estaba activo localmente; la compilación Next.js y el servicio HTTP `200` / contenedor `healthy` quedaron verificados.
 3. **Servidor 2× H200:** `tests/integration/test_vllm_live.py` (`RUN_VLLM_TESTS=1`), NCCL `TP=2 NVLink` y consumo real FP8/BF16 solo pueden validarse al desplegar en el servidor con las 2× H200.
 
-**Veredicto final:** **GATE LOCAL APROBADO (`GO` para merge de `migration/pre-h200` a `main` e inicio de migración controlada al servidor H200 cuando el usuario lo autorice).**
+**Veredicto final:** **GATE LOCAL APROBADO Y MERGED EN `main` (`20a48d5`) — LISTO PARA DESPLIEGUE CONTROLADO EN SERVIDOR H200.**
+
+---
+
+## 5. Resultado del Merge a `main`
+
+- **Commit de merge (`--no-ff`, historial íntegro preservado):** `20a48d5` (`merge: integrate migration/pre-h200 pre-H200 remediation and gate fixes`)
+- **Rama origen integrada:** `migration/pre-h200` (`d16253f`, incluyendo `dcbc3e0` y `d16253f` sin reescribir ni eliminar commits).
+- **Verificaciones post-merge sobre `main`:**
+  - **Backend (`backend/`):** `uv run ruff check .` → `All checks passed!` (`BE_RUFF=0`); `uv run pytest -v` → **`57 passed, 8 skipped`** en `17.00 s` (`BE_PYTEST=0`, pruebas unitarias y con mocks HTTP/SQLite; los 8 tests live de integración se saltaron al requerir flags de entorno).
+  - **Frontend (`frontend/`):** `npm run lint` (`FE_LINT=0`), `npx tsc --noEmit` (`FE_TSC=0`), `npm run build` (`FE_BUILD=0`, Next.js 15.2.4 standalone).
+  - **Docker Compose Config:** `docker compose -f infra/docker-compose.yml --env-file .env.development config --quiet` (`DEV_COMPOSE=0`) y `docker compose -f infra/docker-compose.production.yml --env-file .env.production.example config --quiet` (`PROD_COMPOSE=0`).
+  - **Estado de contenedores locales (`docker compose -f infra/docker-compose.yml --env-file .env.development ps`):** los 5 servicios (`nira-backend`, `nira-frontend`, `nira-postgres`, `nira-redis`, `nira-minio`) siguen **`Up (healthy)`**.
+  - **Alcance excluido verificado:** `legacy/` y `backend/app/core/registry/service.py` (Hallazgo #5) permanecen intactos tras el merge; no se desplegó en el servidor H200 ni se inició la Fase 4.
+- **Pendientes exclusivos del servidor 2× NVIDIA H200 (y notas operativas):**
+  1. Validación live de vLLM (`RUN_VLLM_TESTS=1 VLLM_TEST_ENDPOINT=http://vllm-prime:8000/v1 pytest tests/integration/test_vllm_live.py -v` para `vllm-prime`, `vllm-code` y `vllm-vision`).
+  2. Verificación de hardware y NVLink en Linux (`nvidia-smi topo -m`, `nvidia-fabricmanager`, Docker `--gpus all`).
+  3. Medición real de VRAM y arranque productivo con `infra/docker-compose.production.yml` (`prod-h200-dual` FP8 y `prod-h200-bf16-sequential`).
+  4. Validación del proxy inverso TLS delante de `127.0.0.1:8000` y `127.0.0.1:3000` con secretos productivos reales.
+  5. *(Operativo local / fuera de alcance)* Hallazgo #5 (`seed_from_active_profile`) se mantuvo sin cambios; en laptop requiere `docker compose restart backend` si se ejecutan tests live desde host contra la misma BD. Adicionalmente, en laptop quedó pendiente un recorrido visual interactivo con Chrome DevTools MCP (no bloqueante; build y HTTP `200` `healthy` verificados).
