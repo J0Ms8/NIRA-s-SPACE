@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
@@ -17,6 +17,7 @@ from app.gateway.auth.schemas import (
     LoginRequest,
     RefreshRequest,
     RegisterRequest,
+    SessionSummaryResponse,
     TokenResponse,
     UserMeResponse,
 )
@@ -325,7 +326,58 @@ async def refresh_session(
     token_hash = sha256_hex(payload.refresh_token)
     session = await db.scalar(select(Session).where(Session.refresh_token_hash == token_hash))
     now = datetime.now(UTC)
-    if not session or session.revoked_at is not None:
+    if not session:
+        await _record_denied_audit(
+            request,
+            action="auth.refresh",
+            resource_type="session",
+            resource_id=str(claims.get("sid")) if claims.get("sid") else None,
+            details={"reason": "session_not_found"},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
+        )
+    if session.revoked_at is not None:
+        # Refresh token reuse detected: revoke all active sessions for the user and audit.
+        session_factory = getattr(request.app.state, "session_factory", None)
+        if session_factory is not None:
+            try:
+                async with session_factory() as rev_db:
+                    await rev_db.execute(
+                        update(Session)
+                        .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
+                        .values(revoked_at=now)
+                    )
+                    await write_audit_log(
+                        rev_db,
+                        action="auth.refresh.reuse_detected",
+                        resource_type="session",
+                        resource_id=str(session.id),
+                        status="denied",
+                        user_id=session.user_id,
+                        ip_address=_client_ip(request),
+                        details={"reason": "revoked_refresh_token_reused"},
+                    )
+                    await rev_db.commit()
+            except Exception:
+                logger.exception("Failed persisting refresh reuse revocation")
+        else:
+            await db.execute(
+                update(Session)
+                .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
+                .values(revoked_at=now)
+            )
+            await write_audit_log(
+                db,
+                action="auth.refresh.reuse_detected",
+                resource_type="session",
+                resource_id=str(session.id),
+                status="denied",
+                user_id=session.user_id,
+                ip_address=_client_ip(request),
+                details={"reason": "revoked_refresh_token_reused"},
+            )
+            await db.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
         )
@@ -333,6 +385,14 @@ async def refresh_session(
     if exp.tzinfo is None:
         exp = exp.replace(tzinfo=UTC)
     if exp <= now:
+        await _record_denied_audit(
+            request,
+            action="auth.refresh",
+            resource_type="session",
+            resource_id=str(session.id),
+            user_id=session.user_id,
+            details={"reason": "session_expired"},
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh session expired"
         )
@@ -390,10 +450,67 @@ async def me(
         id=user.id,
         email=user.email,
         role=user.role,
+        external_user_id=user.external_user_id,
+        scopes=list(actor.scopes),
         is_active=user.is_active,
         auth_type=actor.auth_type,
         created_at=user.created_at,
     )
+
+
+@router.get("/sessions", response_model=list[SessionSummaryResponse])
+async def list_sessions(
+    actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("account:read")),
+    db: AsyncSession = Depends(get_db),
+) -> list[SessionSummaryResponse]:
+    stmt = (
+        select(Session)
+        .where(Session.user_id == actor.user_id)
+        .order_by(Session.created_at.desc())
+    )
+    rows = (await db.scalars(stmt)).all()
+    return [
+        SessionSummaryResponse(
+            id=row.id,
+            ip_address=row.ip_address,
+            user_agent=row.user_agent,
+            expires_at=row.expires_at,
+            revoked_at=row.revoked_at,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
+@router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_session(
+    session_id: uuid.UUID,
+    request: Request,
+    actor: AuthActor = Depends(enforce_rate_limit),
+    _scopes: AuthActor = Depends(require_scopes("account:write")),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    session = await db.scalar(
+        select(Session).where(Session.id == session_id, Session.user_id == actor.user_id)
+    )
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Session not found"
+        )
+    if session.revoked_at is None:
+        session.revoked_at = datetime.now(UTC)
+    await write_audit_log(
+        db,
+        action="auth.session.revoke",
+        resource_type="session",
+        resource_id=str(session.id),
+        status="success",
+        user_id=actor.user_id,
+        api_key_id=actor.api_key_id,
+        ip_address=_client_ip(request),
+    )
+    await db.commit()
 
 
 @router.post(
@@ -403,7 +520,7 @@ async def create_api_key(
     payload: CreateApiKeyRequest,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
-    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "account:write")),
     db: AsyncSession = Depends(get_db),
 ) -> ApiKeyCreatedResponse:
     cleaned_scopes = [s.strip().lower() for s in payload.scopes if s and s.strip()]
@@ -464,7 +581,7 @@ async def create_api_key(
 @router.get("/api-keys", response_model=list[ApiKeySummaryResponse])
 async def list_api_keys(
     actor: AuthActor = Depends(enforce_rate_limit),
-    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "account:read", "account:write")),
     db: AsyncSession = Depends(get_db),
 ) -> list[ApiKeySummaryResponse]:
     stmt = (
@@ -494,7 +611,7 @@ async def revoke_api_key(
     key_id: uuid.UUID,
     request: Request,
     actor: AuthActor = Depends(enforce_rate_limit),
-    _scopes: AuthActor = Depends(require_scopes("auth:keys", "*")),
+    _scopes: AuthActor = Depends(require_scopes("auth:keys", "account:write")),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     api_key = await db.scalar(

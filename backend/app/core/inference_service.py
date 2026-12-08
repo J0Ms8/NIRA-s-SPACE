@@ -8,6 +8,17 @@ from typing import Any
 import anyio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.metering.schemas import (
+    CorrelationContext,
+    MediaAndToolUsage,
+    OperationMeteringEvent,
+    TokenUsageDetail,
+)
+from app.core.metering.service import (
+    OperationMeteringService,
+    resolve_engine_id,
+    resolve_operation_type,
+)
 from app.core.registry.service import ModelRegistryService
 from app.core.router.classifier import extract_latest_user_message
 from app.core.router.schemas import RoutingDecision
@@ -85,11 +96,13 @@ class CoreInferenceService:
         adapter_manager: AdapterManager,
         router: NiraRouterService | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        metering_service: OperationMeteringService | None = None,
     ) -> None:
         self.registry = registry
         self.adapter_manager = adapter_manager
         self.router = router
         self.session_factory = session_factory
+        self.metering_service = metering_service
 
     async def _validate_conversation(
         self, db: AsyncSession, conversation_id: uuid.UUID | None, actor: AuthActor
@@ -112,7 +125,8 @@ class CoreInferenceService:
         routing_decision: RoutingDecision | None,
         token_usage: dict[str, Any] | None,
         latency_ms: float | None,
-    ) -> None:
+    ) -> uuid.UUID:
+        assistant_message_id = uuid.uuid4()
         db.add(
             Message(
                 conversation_id=conversation_id,
@@ -122,6 +136,7 @@ class CoreInferenceService:
         )
         db.add(
             Message(
+                id=assistant_message_id,
                 conversation_id=conversation_id,
                 role="assistant",
                 content=assistant_content,
@@ -133,6 +148,7 @@ class CoreInferenceService:
                 latency_ms=latency_ms,
             )
         )
+        return assistant_message_id
 
     async def prepare_execution(
         self,
@@ -264,6 +280,92 @@ class CoreInferenceService:
             usage_mode="auto" if routing_decision is not None else "manual",
         )
 
+    async def _persist_sync_error(
+        self,
+        *,
+        fallback_db: AsyncSession,
+        actor: AuthActor,
+        model_row: ModelRecordORM,
+        conversation_id: uuid.UUID | None,
+        execution_id: uuid.UUID,
+        request_id: str,
+        idempotency_key: str | None,
+        artifact_ids: list[uuid.UUID],
+        external_operation_id: str | None,
+        operation_type: str,
+        engine_id: str,
+        exc: Exception,
+        ip_address: str | None,
+    ) -> None:
+        async def _write(target_db: AsyncSession) -> None:
+            await self._record_execution_audit(
+                target_db,
+                actor=actor,
+                model_row=model_row,
+                conversation_id=conversation_id,
+                status="error",
+                latency_ms=None,
+                ttft_ms=None,
+                usage=None,
+                error=str(exc),
+                ip_address=ip_address,
+                request_id=request_id,
+                extra_details={
+                    "execution_id": str(execution_id),
+                    "error_type": type(exc).__name__,
+                },
+            )
+            if self.metering_service is not None:
+                corr = CorrelationContext(
+                    user_id=actor.user_id,
+                    external_user_id=actor.external_user_id,
+                    conversation_id=conversation_id,
+                    message_id=None,
+                    request_id=request_id,
+                    execution_id=execution_id,
+                    model_id=model_row.id,
+                    engine_id=engine_id,
+                    artifact_ids=list(artifact_ids),
+                    external_operation_id=external_operation_id,
+                    api_key_id=actor.api_key_id,
+                    idempotency_key=idempotency_key,
+                    runtime=model_row.runtime,
+                    runtime_model_id=model_row.runtime_model_id,
+                )
+                event = OperationMeteringEvent(
+                    execution_id=execution_id,
+                    event_type="operation.failed",
+                    correlation=corr,
+                    operation_type=operation_type,
+                    status="failed",
+                    measurement_quality="unavailable",
+                    error_type=type(exc).__name__,
+                    error_detail=str(exc)[:500],
+                )
+                await self.metering_service.record_operation(
+                    target_db, event=event, dispatch_now=True
+                )
+            await target_db.commit()
+
+        try:
+            with anyio.CancelScope(shield=True):
+                if self.session_factory is not None:
+                    async with self.session_factory() as err_db:
+                        try:
+                            await _write(err_db)
+                        except Exception:
+                            if err_db.in_transaction():
+                                await err_db.rollback()
+                            raise
+                else:
+                    await _write(fallback_db)
+        except Exception:
+            logger.exception(
+                "Failed persisting sync error audit/metering (execution_id=%s, request_id=%s)",
+                execution_id,
+                request_id,
+            )
+
     async def chat_completion(
         self,
         db: AsyncSession,
@@ -280,7 +382,15 @@ class CoreInferenceService:
         conversation_id: uuid.UUID | None = None,
         timeout_seconds: float = 60.0,
         ip_address: str | None = None,
+        execution_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+        artifact_ids: list[uuid.UUID] | None = None,
+        external_operation_id: str | None = None,
     ) -> tuple[ModelRecordORM, GenerationResponse, RoutingDecision | None]:
+        exec_id = execution_id or uuid.uuid4()
+        req_id = request_id_ctx.get() or f"internal-{exec_id.hex[:12]}"
+        produced_artifacts = list(artifact_ids) if artifact_ids else []
+
         model_row, gen_req, routing_decision = await self.prepare_execution(
             db,
             actor=actor,
@@ -307,25 +417,41 @@ class CoreInferenceService:
             routing_decision=routing_decision,
         )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
+        engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
+        _, inferred_mods = infer_requirements(
+            messages=messages,
+            stream=False,
+            tools=tools,
+            response_format=response_format,
+        )
+        op_type = resolve_operation_type(
+            model_row.runtime,
+            model_row.modalities,
+            has_images="image" in inferred_mods,
+        )
         try:
             result = await adapter.chat(gen_req)
         except Exception as exc:
-            await self._record_execution_audit(
-                db,
+            await self._persist_sync_error(
+                fallback_db=db,
                 actor=actor,
                 model_row=model_row,
                 conversation_id=conversation_id,
-                status="error",
-                latency_ms=None,
-                ttft_ms=None,
-                usage=None,
-                error=str(exc),
+                execution_id=exec_id,
+                request_id=req_id,
+                idempotency_key=idempotency_key,
+                artifact_ids=produced_artifacts,
+                external_operation_id=external_operation_id,
+                operation_type=op_type,
+                engine_id=engine_id,
+                exc=exc,
                 ip_address=ip_address,
             )
             raise
 
+        assistant_message_id: uuid.UUID | None = None
         if conversation_id is not None:
-            self._persist_chat_messages(
+            assistant_message_id = self._persist_chat_messages(
                 db,
                 conversation_id=conversation_id,
                 user_content=_flatten_message_text(messages),
@@ -347,7 +473,60 @@ class CoreInferenceService:
             usage=result.metrics.usage.model_dump(),
             error=None,
             ip_address=ip_address,
+            request_id=req_id,
+            extra_details={"execution_id": str(exec_id)},
         )
+
+        resolved_ext_op_id = external_operation_id
+        if self.metering_service is not None:
+            corr = CorrelationContext(
+                user_id=actor.user_id,
+                external_user_id=actor.external_user_id,
+                conversation_id=conversation_id,
+                message_id=assistant_message_id,
+                request_id=req_id,
+                execution_id=exec_id,
+                model_id=model_row.id,
+                engine_id=engine_id,
+                artifact_ids=produced_artifacts,
+                external_operation_id=external_operation_id,
+                api_key_id=actor.api_key_id,
+                idempotency_key=idempotency_key,
+                runtime=model_row.runtime,
+                runtime_model_id=model_row.runtime_model_id,
+            )
+            event = OperationMeteringEvent(
+                execution_id=exec_id,
+                event_type="operation.completed",
+                correlation=corr,
+                operation_type=op_type,
+                status="completed",
+                measurement_quality=result.metrics.measurement_quality,
+                token_usage=TokenUsageDetail(
+                    prompt_tokens=result.metrics.usage.prompt_tokens,
+                    completion_tokens=result.metrics.usage.completion_tokens,
+                    total_tokens=result.metrics.usage.total_tokens,
+                    cached_tokens=result.metrics.cached_tokens,
+                    reasoning_tokens=result.metrics.reasoning_tokens,
+                    source=result.metrics.usage.source,
+                ),
+                media_usage=MediaAndToolUsage(
+                    chars_generated=len(result.content),
+                    source=result.metrics.measurement_quality,
+                ),
+                latency_ms=result.metrics.total_latency_ms.value,
+                ttft_ms=result.metrics.ttft_ms.value,
+            )
+            usage_row, _outbox_row = await self.metering_service.record_operation(
+                db, event=event, dispatch_now=True
+            )
+            resolved_ext_op_id = usage_row.external_operation_id
+
+        result.execution_id = exec_id
+        result.request_id = req_id
+        result.message_id = assistant_message_id
+        result.external_operation_id = resolved_ext_op_id
+        result.measurement_quality = result.metrics.measurement_quality
         return model_row, result, routing_decision
 
     async def _finalize_stream_persistence(
@@ -364,21 +543,35 @@ class CoreInferenceService:
         stream_completed: bool,
         metrics: Any,
         err_msg: str | None,
+        err_type: str | None,
         ip_address: str | None,
         request_id: str | None,
-    ) -> None:
+        execution_id: uuid.UUID,
+        idempotency_key: str | None,
+        artifact_ids: list[uuid.UUID],
+        external_operation_id: str | None,
+        operation_type: str,
+        engine_id: str,
+    ) -> tuple[uuid.UUID | None, str | None]:
         usage_dict = metrics.usage.model_dump() if metrics else None
         latency_ms = metrics.total_latency_ms.value if metrics else None
         ttft_ms = metrics.ttft_ms.value if metrics else None
         extra_details = {
             "chars_generated": len(assistant_content),
             "completed": stream_completed,
+            "execution_id": str(execution_id),
         }
+        if err_type:
+            extra_details["error_type"] = err_type
+
+        persisted_message_id: uuid.UUID | None = None
+        resolved_ext_op_id: str | None = external_operation_id
 
         async def _write_records(target_db: AsyncSession) -> None:
+            nonlocal persisted_message_id, resolved_ext_op_id
             # Never persist incomplete responses from failed/cancelled streams as messages.
             if stream_status == "success" and stream_completed and conversation_id is not None:
-                self._persist_chat_messages(
+                persisted_message_id = self._persist_chat_messages(
                     target_db,
                     conversation_id=conversation_id,
                     user_content=user_content,
@@ -404,6 +597,82 @@ class CoreInferenceService:
                 request_id=request_id,
                 extra_details=extra_details,
             )
+            if self.metering_service is not None:
+                if stream_status == "success" and stream_completed:
+                    op_status = "completed"
+                    ev_type = "operation.completed"
+                elif stream_status == "cancelled":
+                    op_status = "cancelled"
+                    ev_type = "operation.cancelled"
+                else:
+                    op_status = "failed"
+                    ev_type = "operation.failed"
+
+                if metrics is not None:
+                    meas_quality = metrics.measurement_quality
+                    tok_detail = TokenUsageDetail(
+                        prompt_tokens=metrics.usage.prompt_tokens,
+                        completion_tokens=metrics.usage.completion_tokens,
+                        total_tokens=metrics.usage.total_tokens,
+                        cached_tokens=metrics.cached_tokens,
+                        reasoning_tokens=metrics.reasoning_tokens,
+                        source=metrics.usage.source,
+                    )
+                    media_detail = MediaAndToolUsage(
+                        chars_generated=len(assistant_content),
+                        source=meas_quality,
+                    )
+                elif assistant_content:
+                    meas_quality = "estimated"
+                    tok_detail = TokenUsageDetail(source="unavailable")
+                    media_detail = MediaAndToolUsage(
+                        chars_generated=len(assistant_content),
+                        source="estimated",
+                    )
+                else:
+                    meas_quality = "unavailable"
+                    tok_detail = TokenUsageDetail(source="unavailable")
+                    media_detail = MediaAndToolUsage(
+                        chars_generated=0,
+                        source="unavailable",
+                    )
+
+                corr = CorrelationContext(
+                    user_id=actor.user_id,
+                    external_user_id=actor.external_user_id,
+                    conversation_id=conversation_id,
+                    message_id=persisted_message_id,
+                    request_id=(
+                        request_id or request_id_ctx.get() or f"internal-{execution_id.hex[:12]}"
+                    ),
+                    execution_id=execution_id,
+                    model_id=model_row.id,
+                    engine_id=engine_id,
+                    artifact_ids=list(artifact_ids),
+                    external_operation_id=external_operation_id,
+                    api_key_id=actor.api_key_id,
+                    idempotency_key=idempotency_key,
+                    runtime=model_row.runtime,
+                    runtime_model_id=model_row.runtime_model_id,
+                )
+                event = OperationMeteringEvent(
+                    execution_id=execution_id,
+                    event_type=ev_type,
+                    correlation=corr,
+                    operation_type=operation_type,
+                    status=op_status,
+                    measurement_quality=meas_quality,
+                    token_usage=tok_detail,
+                    media_usage=media_detail,
+                    latency_ms=latency_ms,
+                    ttft_ms=ttft_ms,
+                    error_type=err_type,
+                    error_detail=err_msg[:500] if err_msg else None,
+                )
+                usage_row, _outbox_row = await self.metering_service.record_operation(
+                    target_db, event=event, dispatch_now=True
+                )
+                resolved_ext_op_id = usage_row.external_operation_id
             await target_db.commit()
 
         try:
@@ -430,6 +699,7 @@ class CoreInferenceService:
                 request_id,
                 stream_status,
             )
+        return persisted_message_id, resolved_ext_op_id
 
     async def chat_stream(
         self,
@@ -447,7 +717,14 @@ class CoreInferenceService:
         conversation_id: uuid.UUID | None = None,
         timeout_seconds: float = 60.0,
         ip_address: str | None = None,
+        execution_id: uuid.UUID | None = None,
+        idempotency_key: str | None = None,
+        artifact_ids: list[uuid.UUID] | None = None,
+        external_operation_id: str | None = None,
     ) -> tuple[ModelRecordORM, AsyncIterator[StreamChunk], RoutingDecision | None]:
+        exec_id = execution_id or uuid.uuid4()
+        produced_artifacts = list(artifact_ids) if artifact_ids else []
+
         model_row, gen_req, routing_decision = await self.prepare_execution(
             db,
             actor=actor,
@@ -474,8 +751,20 @@ class CoreInferenceService:
             routing_decision=routing_decision,
         )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
+        engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
+        _, inferred_mods = infer_requirements(
+            messages=messages,
+            stream=True,
+            tools=tools,
+            response_format=response_format,
+        )
+        op_type = resolve_operation_type(
+            model_row.runtime,
+            model_row.modalities,
+            has_images="image" in inferred_mods,
+        )
         upstream = adapter.chat_stream(gen_req)
-        captured_request_id = request_id_ctx.get()
+        captured_request_id = request_id_ctx.get() or f"internal-{exec_id.hex[:12]}"
         user_text = _flatten_message_text(messages)
         # Commit routing trace / auth metadata before opening a long-lived SSE stream
         # so the request session holds no open DB write transaction during generation.
@@ -488,6 +777,8 @@ class CoreInferenceService:
             stream_completed = False
             stream_status = "error"
             err_msg: str | None = None
+            err_type: str | None = None
+            finalized = False
             try:
                 async for chunk in upstream:
                     if chunk.delta:
@@ -496,17 +787,52 @@ class CoreInferenceService:
                         final_chunk = chunk
                         stream_completed = True
                         stream_status = "success"
+                        msg_id, ext_op_id = await self._finalize_stream_persistence(
+                            fallback_db=db,
+                            actor=actor,
+                            model_row=model_row,
+                            conversation_id=conversation_id,
+                            user_content=user_text,
+                            assistant_content="".join(collected),
+                            routing_decision=routing_decision,
+                            stream_status=stream_status,
+                            stream_completed=stream_completed,
+                            metrics=chunk.metrics,
+                            err_msg=None,
+                            err_type=None,
+                            ip_address=ip_address,
+                            request_id=captured_request_id,
+                            execution_id=exec_id,
+                            idempotency_key=idempotency_key,
+                            artifact_ids=produced_artifacts,
+                            external_operation_id=external_operation_id,
+                            operation_type=op_type,
+                            engine_id=engine_id,
+                        )
+                        finalized = True
+                        chunk.execution_id = exec_id
+                        chunk.request_id = captured_request_id
+                        chunk.message_id = msg_id
+                        chunk.external_operation_id = ext_op_id
+                        chunk.measurement_quality = (
+                            chunk.metrics.measurement_quality
+                            if chunk.metrics
+                            else "unavailable"
+                        )
                     yield chunk
                 if not stream_completed:
                     stream_status = "error"
                     err_msg = "Stream ended without completion sentinel"
+                    err_type = "IncompleteStreamError"
             except (asyncio.CancelledError, GeneratorExit):
                 stream_status = "cancelled"
                 err_msg = "Stream cancelled or client disconnected before completion"
+                err_type = "StreamCancelled"
                 raise
             except Exception as exc:
                 stream_status = "error"
                 err_msg = str(exc)
+                err_type = type(exc).__name__
                 raise
             finally:
                 with anyio.CancelScope(shield=True):
@@ -517,22 +843,30 @@ class CoreInferenceService:
                                 await aclose()
                         except Exception:
                             logger.debug("Ignoring error closing upstream stream", exc_info=True)
-                    metrics = final_chunk.metrics if final_chunk else None
-                    await self._finalize_stream_persistence(
-                        fallback_db=db,
-                        actor=actor,
-                        model_row=model_row,
-                        conversation_id=conversation_id,
-                        user_content=user_text,
-                        assistant_content="".join(collected),
-                        routing_decision=routing_decision,
-                        stream_status=stream_status,
-                        stream_completed=stream_completed,
-                        metrics=metrics,
-                        err_msg=err_msg,
-                        ip_address=ip_address,
-                        request_id=captured_request_id,
-                    )
+                    if not finalized:
+                        metrics = final_chunk.metrics if final_chunk else None
+                        await self._finalize_stream_persistence(
+                            fallback_db=db,
+                            actor=actor,
+                            model_row=model_row,
+                            conversation_id=conversation_id,
+                            user_content=user_text,
+                            assistant_content="".join(collected),
+                            routing_decision=routing_decision,
+                            stream_status=stream_status,
+                            stream_completed=stream_completed,
+                            metrics=metrics,
+                            err_msg=err_msg,
+                            err_type=err_type,
+                            ip_address=ip_address,
+                            request_id=captured_request_id,
+                            execution_id=exec_id,
+                            idempotency_key=idempotency_key,
+                            artifact_ids=produced_artifacts,
+                            external_operation_id=external_operation_id,
+                            operation_type=op_type,
+                            engine_id=engine_id,
+                        )
 
         return model_row, _observed_stream(), routing_decision
 

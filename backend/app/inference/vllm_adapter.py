@@ -110,12 +110,26 @@ class VLLMAdapter(InferenceAdapter):
         p = usage_raw.get("prompt_tokens")
         c = usage_raw.get("completion_tokens")
         t = usage_raw.get("total_tokens")
+        prompt_details = usage_raw.get("prompt_tokens_details")
+        cached = (
+            prompt_details.get("cached_tokens")
+            if isinstance(prompt_details, dict)
+            else None
+        )
+        completion_details = usage_raw.get("completion_tokens_details")
+        reasoning = (
+            completion_details.get("reasoning_tokens")
+            if isinstance(completion_details, dict)
+            else None
+        )
         if p is None and c is None and t is None:
             return TokenUsage(source="unavailable")
         return TokenUsage(
             prompt_tokens=int(p) if p is not None else None,
             completion_tokens=int(c) if c is not None else None,
             total_tokens=int(t) if t is not None else None,
+            cached_tokens=int(cached) if cached is not None else None,
+            reasoning_tokens=int(reasoning) if reasoning is not None else None,
             source="measured",
         )
 
@@ -305,6 +319,7 @@ class VLLMAdapter(InferenceAdapter):
             raise RuntimeUnavailableError(f"vLLM unreachable: {exc}") from exc
 
         choice = (data.get("choices") or [{}])[0]
+        usage = self._parse_usage(data.get("usage"))
         return GenerationResponse(
             id=data.get("id") or f"vllm-gen-{uuid.uuid4().hex[:12]}",
             model=data.get("model") or request.model,
@@ -319,7 +334,10 @@ class VLLMAdapter(InferenceAdapter):
                     source="measured",
                     note="non-streaming completion",
                 ),
-                usage=self._parse_usage(data.get("usage")),
+                usage=usage,
+                cached_tokens=usage.cached_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                measurement_quality=usage.source,
             ),
         )
 
@@ -350,6 +368,9 @@ class VLLMAdapter(InferenceAdapter):
                     source="measured",
                 ),
                 usage=usage,
+                cached_tokens=usage.cached_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                measurement_quality=usage.source,
             ),
         )
 
@@ -446,6 +467,7 @@ class VLLMAdapter(InferenceAdapter):
 
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
+        usage = self._parse_usage(data.get("usage"))
         return GenerationResponse(
             id=data.get("id") or f"vllm-chat-{uuid.uuid4().hex[:12]}",
             model=data.get("model") or request.model,
@@ -461,7 +483,10 @@ class VLLMAdapter(InferenceAdapter):
                     source="measured",
                     note="non-streaming completion",
                 ),
-                usage=self._parse_usage(data.get("usage")),
+                usage=usage,
+                cached_tokens=usage.cached_tokens,
+                reasoning_tokens=usage.reasoning_tokens,
+                measurement_quality=usage.source,
             ),
         )
 

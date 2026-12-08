@@ -1,96 +1,101 @@
 "use client";
 
-import { useState } from "react";
-import { niraApi } from "@/lib/api";
-import type { ApiKeyCreated, ApiKeySummary, TokenResponse, UserMeResponse } from "@/types/api";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import { ApiError } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
 
-export default function AuthAndKeysPage() {
+export default function AuthPage() {
+  const router = useRouter();
+  const { login, register, isAuthenticated, loading } = useAuth();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [tokens, setTokens] = useState<TokenResponse | null>(null);
-  const [me, setMe] = useState<UserMeResponse | null>(null);
-  const [keys, setKeys] = useState<ApiKeySummary[]>([]);
-  const [newKeyName, setNewKeyName] = useState("local-integration");
-  const [createdKey, setCreatedKey] = useState<ApiKeyCreated | null>(null);
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  async function refreshSessionData(accessToken: string) {
-    const [profile, apiKeys] = await Promise.all([
-      niraApi.me(accessToken),
-      niraApi.listApiKeys(accessToken),
-    ]);
-    setMe(profile);
-    setKeys(apiKeys);
-  }
+  useEffect(() => {
+    if (!loading && isAuthenticated) {
+      router.replace("/");
+    }
+  }, [loading, isAuthenticated, router]);
 
-  async function handleAuthSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
-    setStatusMsg(null);
+    setSubmitting(true);
     try {
-      const res =
-        mode === "register"
-          ? await niraApi.register(email, password)
-          : await niraApi.login(email, password);
-      if (typeof window !== "undefined") {
-        window.sessionStorage.setItem("nira_access_token", res.access_token);
+      if (mode === "register") {
+        await register(email, password);
+      } else {
+        await login(email, password);
       }
-      setTokens(res);
-      await refreshSessionData(res.access_token);
-      setStatusMsg(`Authenticated as ${res.email} (${res.role})`);
+      router.replace("/");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Authentication failed");
+      if (err instanceof ApiError) {
+        setErrorMsg(err.detail);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "Authentication failed");
+      }
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  async function handleCreateKey(e: React.FormEvent) {
-    e.preventDefault();
-    if (!tokens) return;
-    setErrorMsg(null);
-    try {
-      const created = await niraApi.createApiKey(tokens.access_token, newKeyName);
-      setCreatedKey(created);
-      await refreshSessionData(tokens.access_token);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to create API key");
-    }
-  }
-
-  async function handleRevoke(keyId: string) {
-    if (!tokens) return;
-    setErrorMsg(null);
-    try {
-      await niraApi.revokeApiKey(tokens.access_token, keyId);
-      await refreshSessionData(tokens.access_token);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Failed to revoke API key");
-    }
-  }
-
-  async function handleLogout() {
-    if (!tokens) return;
-    await niraApi.logout(tokens.refresh_token, tokens.access_token);
-    if (typeof window !== "undefined") {
-      window.sessionStorage.removeItem("nira_access_token");
-    }
-    setTokens(null);
-    setMe(null);
-    setKeys([]);
-    setCreatedKey(null);
-    setStatusMsg("Signed out");
+  if (loading || isAuthenticated) {
+    return (
+      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-8 text-center text-sm text-zinc-400">
+        {loading ? "Checking active session..." : "Signed in. Redirecting to workspace..."}
+      </div>
+    );
   }
 
   return (
-    <div className="max-w-4xl space-y-8">
-      <div className="border-b border-zinc-800 pb-6">
+    <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-7 shadow-2xl space-y-6">
+      <div className="space-y-1.5">
+        <div className="flex items-center gap-2">
+          <span className="h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.6)]" />
+          <span className="text-xs font-semibold uppercase tracking-widest text-cyan-300">
+            NIRA SPACE
+          </span>
+        </div>
         <h1 className="text-2xl font-semibold tracking-tight text-zinc-100">
-          Authentication & API Keys
+          {mode === "login" ? "Sign in to your workspace" : "Create your account"}
         </h1>
-        <p className="mt-1 text-sm text-zinc-400">
-          Session management, Argon2 user accounts, and scoped API keys for external integrations.
+        <p className="text-sm text-zinc-400">
+          Persistent JWT sessions with automatic refresh rotation.
         </p>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 rounded-xl bg-zinc-950 p-1 border border-zinc-800">
+        <button
+          type="button"
+          onClick={() => {
+            setMode("login");
+            setErrorMsg(null);
+          }}
+          className={`rounded-lg py-2 text-sm font-medium transition-colors ${
+            mode === "login"
+              ? "bg-cyan-500 text-zinc-950"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          Login
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setMode("register");
+            setErrorMsg(null);
+          }}
+          className={`rounded-lg py-2 text-sm font-medium transition-colors ${
+            mode === "register"
+              ? "bg-cyan-500 text-zinc-950"
+              : "text-zinc-400 hover:text-zinc-200"
+          }`}
+        >
+          Register
+        </button>
       </div>
 
       {errorMsg && (
@@ -98,170 +103,55 @@ export default function AuthAndKeysPage() {
           {errorMsg}
         </div>
       )}
-      {statusMsg && (
-        <div className="rounded-xl border border-emerald-800/70 bg-emerald-950/40 p-3 text-sm text-emerald-200">
-          {statusMsg}
-        </div>
-      )}
 
-      {!tokens ? (
-        <form
-          onSubmit={handleAuthSubmit}
-          className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-6 space-y-4 max-w-md"
+      <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+        <div>
+          <label htmlFor="auth-email" className="block text-xs uppercase tracking-wider text-zinc-400">
+            Email
+          </label>
+          <input
+            id="auth-email"
+            type="email"
+            required
+            autoComplete="email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
+            placeholder="architect@example.com"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="auth-password" className="block text-xs uppercase tracking-wider text-zinc-400">
+            Password
+          </label>
+          <input
+            id="auth-password"
+            type="password"
+            required
+            minLength={mode === "register" ? 8 : 1}
+            autoComplete={mode === "register" ? "new-password" : "current-password"}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="mt-1.5 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-cyan-500 focus:outline-none"
+            placeholder={mode === "register" ? "Minimum 8 characters" : "Enter your password"}
+          />
+        </div>
+
+        <button
+          type="submit"
+          disabled={submitting}
+          className="w-full rounded-lg bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50 transition-colors"
         >
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setMode("login")}
-              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
-                mode === "login"
-                  ? "bg-cyan-500 text-zinc-950"
-                  : "bg-zinc-800 text-zinc-300"
-              }`}
-            >
-              Login
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("register")}
-              className={`rounded-lg px-3 py-1.5 text-sm font-medium ${
-                mode === "register"
-                  ? "bg-cyan-500 text-zinc-950"
-                  : "bg-zinc-800 text-zinc-300"
-              }`}
-            >
-              Register
-            </button>
-          </div>
-
-          <div>
-            <label className="block text-xs uppercase text-zinc-400">Email</label>
-            <input
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-cyan-500 focus:outline-none"
-              placeholder="architect@example.com"
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs uppercase text-zinc-400">Password</label>
-            <input
-              type="password"
-              required
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-cyan-500 focus:outline-none"
-              placeholder="Minimum 8 characters"
-            />
-          </div>
-
-          <button
-            type="submit"
-            className="w-full rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-cyan-400"
-          >
-            {mode === "register" ? "Create Account" : "Sign In"}
-          </button>
-        </form>
-      ) : (
-        <div className="space-y-6">
-          <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
-            <div>
-              <p className="text-xs uppercase text-zinc-500">Signed-in Actor</p>
-              <p className="mt-1 font-mono text-sm text-zinc-100">
-                {me?.email} · role: <span className="text-cyan-300">{me?.role}</span>
-              </p>
-            </div>
-            <button
-              onClick={() => void handleLogout()}
-              className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-200 hover:bg-zinc-800"
-            >
-              Sign Out
-            </button>
-          </div>
-
-          <form
-            onSubmit={handleCreateKey}
-            className="flex flex-wrap items-end gap-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
-          >
-            <div className="flex-1 min-w-[220px]">
-              <label className="block text-xs uppercase text-zinc-400">New API Key Name</label>
-              <input
-                type="text"
-                required
-                value={newKeyName}
-                onChange={(e) => setNewKeyName(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100"
-              />
-            </div>
-            <button
-              type="submit"
-              className="rounded-lg bg-cyan-500 px-4 py-2 text-sm font-semibold text-zinc-950 hover:bg-cyan-400"
-            >
-              Generate API Key
-            </button>
-          </form>
-
-          {createdKey && (
-            <div className="rounded-xl border border-amber-700/60 bg-amber-950/30 p-4 space-y-1">
-              <p className="text-xs font-semibold uppercase text-amber-300">
-                Copy now — shown once
-              </p>
-              <p className="font-mono text-xs break-all text-zinc-100">{createdKey.api_key}</p>
-            </div>
-          )}
-
-          <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-zinc-800 bg-zinc-900/80 text-xs uppercase text-zinc-400">
-                <tr>
-                  <th className="px-4 py-3">Name</th>
-                  <th className="px-4 py-3">Prefix</th>
-                  <th className="px-4 py-3">RPM Limit</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800/80">
-                {keys.map((k) => (
-                  <tr key={k.id}>
-                    <td className="px-4 py-3 text-zinc-100">{k.name}</td>
-                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">{k.key_prefix}…</td>
-                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">{k.rate_limit_rpm}</td>
-                    <td className="px-4 py-3 font-mono text-xs">
-                      {k.revoked_at ? (
-                        <span className="text-rose-400">revoked</span>
-                      ) : (
-                        <span className="text-emerald-400">active</span>
-                      )}
-                    </td>
-                    <td className="px-4 py-3">
-                      {!k.revoked_at && (
-                        <button
-                          onClick={() => void handleRevoke(k.id)}
-                          className="text-xs text-rose-300 hover:text-rose-200 underline"
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {keys.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-xs text-zinc-500">
-                      No API keys issued yet.
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      )}
+          {submitting
+            ? mode === "register"
+              ? "Creating Account..."
+              : "Signing In..."
+            : mode === "register"
+              ? "Create Account"
+              : "Sign In"}
+        </button>
+      </form>
     </div>
   );
 }

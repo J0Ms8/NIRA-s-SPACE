@@ -1,15 +1,17 @@
+import contextlib
 import json
 import logging
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.inference_service import CoreInferenceService
+from app.core.metering.service import OperationMeteringService
 from app.core.router.schemas import RoutingDecision
 from app.gateway.auth.dependencies import AuthActor, get_db, require_scopes
 from app.gateway.middleware.rate_limit import enforce_rate_limit
@@ -23,8 +25,10 @@ from app.inference.errors import (
     ModelNotFoundInRuntimeError,
     RuntimeUnavailableError,
 )
-from app.inference.schemas import ChatMessage, InferenceMetrics
+from app.inference.schemas import ChatMessage, InferenceMetrics, TokenUsage
 from app.observability.logging import request_id_ctx
+from app.observability.schemas import MetricProvenance, MetricValue
+from app.storage.models import Message, OperationUsageRecord
 
 router = APIRouter(prefix="/api/v1/chat", tags=["Chat & Inference"])
 logger = logging.getLogger("nira.gateway.chat")
@@ -42,6 +46,8 @@ class ChatCompletionRequest(BaseModel):
     response_format: dict[str, Any] | Literal["json"] | None = None
     conversation_id: uuid.UUID | None = None
     timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
+    artifact_ids: list[uuid.UUID] | None = None
+    use_server_context: bool = True
 
 
 class OpenAIChoiceMessage(BaseModel):
@@ -68,6 +74,12 @@ class NiraCompletionMetadata(BaseModel):
     runtime_model_id: str
     selection_mode: Literal["auto", "explicit"]
     conversation_id: uuid.UUID | None = None
+    execution_id: uuid.UUID | None = None
+    request_id: str | None = None
+    message_id: uuid.UUID | None = None
+    artifact_ids: list[uuid.UUID] = Field(default_factory=list)
+    measurement_quality: MetricProvenance = "unavailable"
+    external_operation_id: str | None = None
     metrics: InferenceMetrics
     routing: RoutingDecision | None = None
 
@@ -84,6 +96,152 @@ class ChatCompletionResponse(BaseModel):
 
 def _get_core_inference(request: Request) -> CoreInferenceService:
     return request.app.state.core_inference
+
+
+def _get_metering_service(request: Request) -> OperationMeteringService | None:
+    return getattr(request.app.state, "metering_service", None)
+
+
+async def _build_idempotent_replay(
+    db: AsyncSession,
+    *,
+    existing: OperationUsageRecord,
+    selection_mode: Literal["auto", "explicit"],
+    requested_model: str,
+) -> ChatCompletionResponse:
+    content = ""
+    if existing.message_id is not None:
+        msg = await db.get(Message, existing.message_id)
+        if msg is not None:
+            content = msg.content
+    tu = existing.token_usage or {}
+    quality: MetricProvenance = (
+        existing.measurement_quality  # type: ignore[assignment]
+        if existing.measurement_quality in ("measured", "estimated", "unavailable")
+        else "unavailable"
+    )
+    usage_source: MetricProvenance = (
+        tu.get("source")
+        if tu.get("source") in ("measured", "estimated", "unavailable")
+        else quality
+    )
+    latency_val = existing.latency_ms
+    metrics = InferenceMetrics(
+        total_latency_ms=MetricValue[float](
+            value=latency_val,
+            unit="ms",
+            source="measured" if latency_val is not None else "unavailable",
+        ),
+        ttft_ms=MetricValue[float](
+            value=latency_val,
+            unit="ms",
+            source="measured" if latency_val is not None else "unavailable",
+        ),
+        usage=TokenUsage(
+            prompt_tokens=tu.get("prompt_tokens"),
+            completion_tokens=tu.get("completion_tokens"),
+            total_tokens=tu.get("total_tokens"),
+            cached_tokens=tu.get("cached_tokens"),
+            reasoning_tokens=tu.get("reasoning_tokens"),
+            source=usage_source,
+        ),
+        cached_tokens=tu.get("cached_tokens"),
+        reasoning_tokens=tu.get("reasoning_tokens"),
+        measurement_quality=quality,
+    )
+    artifact_uuids: list[uuid.UUID] = []
+    for raw_aid in existing.artifact_ids or []:
+        with contextlib.suppress(ValueError):
+            artifact_uuids.append(uuid.UUID(str(raw_aid)))
+    return ChatCompletionResponse(
+        id=f"nira-replay-{existing.execution_id.hex[:12]}",
+        created=int(existing.created_at.timestamp()),
+        model=existing.model_id or requested_model,
+        choices=[OpenAIChoice(message=OpenAIChoiceMessage(content=content))],
+        usage=OpenAIUsage(
+            prompt_tokens=tu.get("prompt_tokens"),
+            completion_tokens=tu.get("completion_tokens"),
+            total_tokens=tu.get("total_tokens"),
+        ),
+        nira=NiraCompletionMetadata(
+            model_id=existing.model_id or requested_model,
+            runtime=existing.engine_id or "unknown",
+            runtime_model_id=existing.model_id or requested_model,
+            selection_mode=selection_mode,
+            conversation_id=existing.conversation_id,
+            execution_id=existing.execution_id,
+            request_id=existing.request_id,
+            message_id=existing.message_id,
+            artifact_ids=artifact_uuids,
+            measurement_quality=quality,
+            external_operation_id=existing.external_operation_id,
+            metrics=metrics,
+            routing=None,
+        ),
+    )
+
+
+async def _sse_replay_generator(
+    *,
+    replay: ChatCompletionResponse,
+) -> AsyncIterator[str]:
+    nira_meta = replay.nira
+    start_payload = {
+        "event": "start",
+        "nira": {
+            "model_id": nira_meta.model_id,
+            "runtime": nira_meta.runtime,
+            "runtime_model_id": nira_meta.runtime_model_id,
+            "selection_mode": nira_meta.selection_mode,
+            "conversation_id": (
+                str(nira_meta.conversation_id) if nira_meta.conversation_id else None
+            ),
+            "execution_id": (
+                str(nira_meta.execution_id) if nira_meta.execution_id else None
+            ),
+            "request_id": nira_meta.request_id,
+            "artifact_ids": [str(a) for a in nira_meta.artifact_ids],
+        },
+    }
+    yield f"data: {json.dumps(start_payload)}\n\n"
+    content = replay.choices[0].message.content if replay.choices else ""
+    if content:
+        delta_payload = {
+            "id": replay.id,
+            "object": "chat.completion.chunk",
+            "model": replay.model,
+            "choices": [
+                {"index": 0, "delta": {"content": content}, "finish_reason": None}
+            ],
+            "nira": {
+                "model_id": nira_meta.model_id,
+                "runtime": nira_meta.runtime,
+                "done": False,
+            },
+        }
+        yield f"data: {json.dumps(delta_payload)}\n\n"
+    done_payload = {
+        "id": replay.id,
+        "object": "chat.completion.chunk",
+        "model": replay.model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "nira": {
+            "model_id": nira_meta.model_id,
+            "runtime": nira_meta.runtime,
+            "done": True,
+            "execution_id": (
+                str(nira_meta.execution_id) if nira_meta.execution_id else None
+            ),
+            "request_id": nira_meta.request_id,
+            "message_id": str(nira_meta.message_id) if nira_meta.message_id else None,
+            "artifact_ids": [str(a) for a in nira_meta.artifact_ids],
+            "measurement_quality": nira_meta.measurement_quality,
+            "external_operation_id": nira_meta.external_operation_id,
+            "metrics": nira_meta.metrics.model_dump(mode="json"),
+        },
+    }
+    yield f"data: {json.dumps(done_payload)}\n\n"
+    yield "data: [DONE]\n\n"
 
 
 def _map_inference_error(exc: InferenceError) -> HTTPException:
@@ -170,9 +328,14 @@ async def _sse_generator(
     selection_mode: str,
     stream: AsyncIterator,
     conversation_id: uuid.UUID | None = None,
+    execution_id: uuid.UUID | None = None,
+    request_id: str | None = None,
+    artifact_ids: list[uuid.UUID] | None = None,
     routing_decision: RoutingDecision | None = None,
 ) -> AsyncIterator[str]:
     client_disconnected = False
+    resolved_req_id = request_id or request_id_ctx.get()
+    artifact_str_ids = [str(a) for a in (artifact_ids or [])]
     try:
         start_nira: dict[str, Any] = {
             "model_id": model_id,
@@ -180,6 +343,9 @@ async def _sse_generator(
             "runtime_model_id": runtime_model_id,
             "selection_mode": selection_mode,
             "conversation_id": str(conversation_id) if conversation_id else None,
+            "execution_id": str(execution_id) if execution_id else None,
+            "request_id": resolved_req_id,
+            "artifact_ids": artifact_str_ids,
         }
         if routing_decision is not None:
             start_nira["routing"] = routing_decision.model_dump(mode="json")
@@ -193,6 +359,26 @@ async def _sse_generator(
             if await request.is_disconnected():
                 client_disconnected = True
                 break
+            nira_chunk: dict[str, Any] = {
+                "model_id": model_id,
+                "runtime": runtime,
+                "done": chunk.done,
+            }
+            if chunk.done:
+                nira_chunk["execution_id"] = (
+                    str(chunk.execution_id)
+                    if chunk.execution_id
+                    else (str(execution_id) if execution_id else None)
+                )
+                nira_chunk["request_id"] = chunk.request_id or resolved_req_id
+                nira_chunk["message_id"] = (
+                    str(chunk.message_id) if chunk.message_id else None
+                )
+                nira_chunk["artifact_ids"] = artifact_str_ids
+                nira_chunk["measurement_quality"] = chunk.measurement_quality or (
+                    chunk.metrics.measurement_quality if chunk.metrics else "unavailable"
+                )
+                nira_chunk["external_operation_id"] = chunk.external_operation_id
             payload: dict[str, Any] = {
                 "id": chunk.id,
                 "object": "chat.completion.chunk",
@@ -206,11 +392,7 @@ async def _sse_generator(
                         "finish_reason": chunk.finish_reason,
                     }
                 ],
-                "nira": {
-                    "model_id": model_id,
-                    "runtime": runtime,
-                    "done": chunk.done,
-                },
+                "nira": nira_chunk,
             }
             if chunk.tool_calls:
                 payload["choices"][0]["delta"]["tool_calls"] = chunk.tool_calls
@@ -241,6 +423,7 @@ async def _sse_generator(
 async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     actor: AuthActor = Depends(enforce_rate_limit),
     _scopes: AuthActor = Depends(require_scopes("chat:invoke")),
     db: AsyncSession = Depends(get_db),
@@ -250,7 +433,30 @@ async def chat_completions(
         "auto" if payload.model.strip().lower() == "nira-auto" else "explicit"
     )
     ip = request.client.host if request.client else None
+    req_id = request_id_ctx.get()
+    produced_artifacts = list(payload.artifact_ids or [])
+    metering = _get_metering_service(request)
 
+    if idempotency_key and metering is not None:
+        existing = await metering.find_existing_by_idempotency(
+            db, actor.user_id, idempotency_key
+        )
+        if existing is not None and existing.status in ("completed", "success"):
+            replay = await _build_idempotent_replay(
+                db,
+                existing=existing,
+                selection_mode=selection_mode,
+                requested_model=payload.model,
+            )
+            if payload.stream:
+                return StreamingResponse(
+                    _sse_replay_generator(replay=replay),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+            return replay
+
+    exec_id = uuid.uuid4()
     if payload.stream:
         try:
             model_row, stream, routing_decision = await core.chat_stream(
@@ -267,6 +473,9 @@ async def chat_completions(
                 conversation_id=payload.conversation_id,
                 timeout_seconds=payload.timeout_seconds,
                 ip_address=ip,
+                execution_id=exec_id,
+                idempotency_key=idempotency_key,
+                artifact_ids=produced_artifacts,
             )
         except InferenceError as exc:
             raise _map_inference_error(exc) from exc
@@ -280,6 +489,9 @@ async def chat_completions(
                 selection_mode=selection_mode,
                 stream=stream,
                 conversation_id=payload.conversation_id,
+                execution_id=exec_id,
+                request_id=req_id,
+                artifact_ids=produced_artifacts,
                 routing_decision=routing_decision,
             ),
             media_type="text/event-stream",
@@ -301,6 +513,9 @@ async def chat_completions(
             conversation_id=payload.conversation_id,
             timeout_seconds=payload.timeout_seconds,
             ip_address=ip,
+            execution_id=exec_id,
+            idempotency_key=idempotency_key,
+            artifact_ids=produced_artifacts,
         )
     except InferenceError as exc:
         raise _map_inference_error(exc) from exc
@@ -329,6 +544,12 @@ async def chat_completions(
             runtime_model_id=model_row.runtime_model_id,
             selection_mode=selection_mode,
             conversation_id=payload.conversation_id,
+            execution_id=result.execution_id,
+            request_id=result.request_id,
+            message_id=result.message_id,
+            artifact_ids=produced_artifacts,
+            measurement_quality=result.measurement_quality,
+            external_operation_id=result.external_operation_id,
             metrics=result.metrics,
             routing=routing_decision,
         ),
@@ -339,6 +560,7 @@ async def chat_completions(
 async def chat_stream(
     payload: ChatCompletionRequest,
     request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     actor: AuthActor = Depends(enforce_rate_limit),
     _scopes: AuthActor = Depends(require_scopes("chat:invoke")),
     db: AsyncSession = Depends(get_db),
@@ -348,6 +570,27 @@ async def chat_stream(
         "auto" if payload.model.strip().lower() == "nira-auto" else "explicit"
     )
     ip = request.client.host if request.client else None
+    req_id = request_id_ctx.get()
+    exec_id = uuid.uuid4()
+    produced_artifacts = list(payload.artifact_ids or [])
+    metering = _get_metering_service(request)
+
+    if idempotency_key and metering is not None:
+        existing = await metering.find_existing_by_idempotency(
+            db, actor.user_id, idempotency_key
+        )
+        if existing is not None and existing.status in ("completed", "success"):
+            replay = await _build_idempotent_replay(
+                db,
+                existing=existing,
+                selection_mode=selection_mode,
+                requested_model=payload.model,
+            )
+            return StreamingResponse(
+                _sse_replay_generator(replay=replay),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
     try:
         model_row, stream, routing_decision = await core.chat_stream(
             db,
@@ -363,6 +606,9 @@ async def chat_stream(
             conversation_id=payload.conversation_id,
             timeout_seconds=payload.timeout_seconds,
             ip_address=ip,
+            execution_id=exec_id,
+            idempotency_key=idempotency_key,
+            artifact_ids=produced_artifacts,
         )
     except InferenceError as exc:
         raise _map_inference_error(exc) from exc
@@ -376,6 +622,9 @@ async def chat_stream(
             selection_mode=selection_mode,
             stream=stream,
             conversation_id=payload.conversation_id,
+            execution_id=exec_id,
+            request_id=req_id,
+            artifact_ids=produced_artifacts,
             routing_decision=routing_decision,
         ),
         media_type="text/event-stream",

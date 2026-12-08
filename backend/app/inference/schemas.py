@@ -1,7 +1,8 @@
+import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.observability.schemas import MetricProvenance, MetricValue
 
@@ -98,6 +99,8 @@ class TokenUsage(BaseModel):
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
     source: MetricProvenance = "unavailable"
 
 
@@ -105,6 +108,25 @@ class InferenceMetrics(BaseModel):
     total_latency_ms: MetricValue[float]
     ttft_ms: MetricValue[float]
     usage: TokenUsage
+    cached_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    measurement_quality: MetricProvenance = "unavailable"
+
+    @model_validator(mode="after")
+    def _sync_usage_fields(self) -> "InferenceMetrics":
+        if self.cached_tokens is None and self.usage.cached_tokens is not None:
+            self.cached_tokens = self.usage.cached_tokens
+        elif self.usage.cached_tokens is None and self.cached_tokens is not None:
+            self.usage.cached_tokens = self.cached_tokens
+
+        if self.reasoning_tokens is None and self.usage.reasoning_tokens is not None:
+            self.reasoning_tokens = self.usage.reasoning_tokens
+        elif self.usage.reasoning_tokens is None and self.reasoning_tokens is not None:
+            self.usage.reasoning_tokens = self.reasoning_tokens
+
+        if self.measurement_quality == "unavailable" and self.usage.source != "unavailable":
+            self.measurement_quality = self.usage.source
+        return self
 
 
 class GenerationResponse(BaseModel):
@@ -116,6 +138,11 @@ class GenerationResponse(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     metrics: InferenceMetrics
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    execution_id: uuid.UUID | None = None
+    request_id: str | None = None
+    message_id: uuid.UUID | None = None
+    external_operation_id: str | None = None
+    measurement_quality: MetricProvenance = "unavailable"
 
 
 class StreamChunk(BaseModel):
@@ -128,6 +155,11 @@ class StreamChunk(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     metrics: InferenceMetrics | None = None
     error: str | None = None
+    execution_id: uuid.UUID | None = None
+    request_id: str | None = None
+    message_id: uuid.UUID | None = None
+    external_operation_id: str | None = None
+    measurement_quality: MetricProvenance | None = None
 
 
 class ModelInfo(BaseModel):

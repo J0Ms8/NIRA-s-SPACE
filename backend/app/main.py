@@ -7,16 +7,21 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config.settings import Settings, get_settings
 from app.core.inference_service import CoreInferenceService
+from app.core.metering.service import OperationMeteringService
 from app.core.registry.service import ModelRegistryService
 from app.core.router.service import NiraRouterService
 from app.gateway.middleware.rate_limit import RateLimiter
 from app.gateway.middleware.request_context import RequestContextMiddleware
+from app.gateway.routes.admin_users import router as admin_users_router
 from app.gateway.routes.auth import router as auth_router
 from app.gateway.routes.chat import router as chat_router
 from app.gateway.routes.models import router as models_router
 from app.gateway.routes.router import router as router_api_router
 from app.gateway.routes.system import router as system_router
+from app.gateway.routes.usage import router as usage_router
 from app.inference.factory import AdapterManager
+from app.integrations.external_platform.gateway import SandboxExternalPlatformAdapter
+from app.integrations.external_platform.outbox import OutboxDispatcher
 from app.observability.logging import configure_logging
 from app.storage.db import create_engine_and_sessionmaker
 from app.storage.object_store import (
@@ -57,11 +62,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         adapter_manager=adapter_manager,
         settings=cfg,
     )
+    external_platform_gateway = SandboxExternalPlatformAdapter()
+    outbox_dispatcher = OutboxDispatcher(gateway=external_platform_gateway)
+    metering_service = OperationMeteringService(
+        gateway=external_platform_gateway,
+        outbox_dispatcher=outbox_dispatcher,
+    )
     core_inference = CoreInferenceService(
         registry=model_registry,
         adapter_manager=adapter_manager,
         router=nira_router,
         session_factory=session_factory,
+        metering_service=metering_service,
     )
 
     @asynccontextmanager
@@ -105,6 +117,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.adapter_manager = adapter_manager
     app.state.model_registry = model_registry
     app.state.nira_router = nira_router
+    app.state.external_platform_gateway = external_platform_gateway
+    app.state.outbox_dispatcher = outbox_dispatcher
+    app.state.metering_service = metering_service
     app.state.core_inference = core_inference
 
     app.add_middleware(RequestContextMiddleware)
@@ -118,9 +133,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.include_router(system_router)
     app.include_router(auth_router)
+    app.include_router(admin_users_router)
     app.include_router(models_router)
     app.include_router(router_api_router)
     app.include_router(chat_router)
+    app.include_router(usage_router)
 
     return app
 

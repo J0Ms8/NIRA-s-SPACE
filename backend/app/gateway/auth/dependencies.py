@@ -23,6 +23,32 @@ class AuthActor:
     api_key_id: uuid.UUID | None
     scopes: list[str]
     rate_limit_rpm: int
+    external_user_id: str | None = None
+
+
+_USER_DEFAULT_SCOPES = [
+    "chat:invoke",
+    "models:read",
+    "conversations:read",
+    "conversations:write",
+    "files:read",
+    "files:write",
+    "usage:read",
+    "account:read",
+    "account:write",
+]
+_ADMIN_DEFAULT_SCOPES = ["*"]
+_FALLBACK_DEFAULT_SCOPES = ["chat:invoke", "models:read", "account:read"]
+
+
+def default_scopes_for_role(role: str) -> list[str]:
+    """Return least-privilege default scopes for a user role."""
+    normalized = (role or "").strip().lower()
+    if normalized == "admin":
+        return list(_ADMIN_DEFAULT_SCOPES)
+    if normalized == "user":
+        return list(_USER_DEFAULT_SCOPES)
+    return list(_FALLBACK_DEFAULT_SCOPES)
 
 
 def actor_has_scope(actor: AuthActor, *accepted_scopes: str) -> bool:
@@ -124,6 +150,7 @@ async def get_current_actor(
             api_key_id=api_key.id,
             scopes=list(api_key.scopes),
             rate_limit_rpm=api_key.rate_limit_rpm,
+            external_user_id=user.external_user_id,
         )
         request.state.actor = actor
         return actor
@@ -151,14 +178,34 @@ async def get_current_actor(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive"
             )
+        role_scopes = default_scopes_for_role(user.role)
+        raw_claim_scopes = payload.get("scopes")
+        if isinstance(raw_claim_scopes, list) and all(
+            isinstance(s, str) for s in raw_claim_scopes
+        ):
+            if "*" in role_scopes:
+                jwt_scopes = [s.strip().lower() for s in raw_claim_scopes if s.strip()] or list(
+                    role_scopes
+                )
+            else:
+                allowed = {s.lower() for s in role_scopes}
+                jwt_scopes = [
+                    s.strip().lower()
+                    for s in raw_claim_scopes
+                    if s.strip().lower() in allowed
+                ]
+        else:
+            jwt_scopes = role_scopes
+
         actor = AuthActor(
             user_id=user.id,
             email=user.email,
             role=user.role,
             auth_type="jwt",
             api_key_id=None,
-            scopes=["*"],
+            scopes=jwt_scopes,
             rate_limit_rpm=settings.rate_limit_default_rpm,
+            external_user_id=user.external_user_id,
         )
         request.state.actor = actor
         return actor

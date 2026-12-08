@@ -32,8 +32,19 @@ class UserMeResponse(BaseModel):
     id: uuid.UUID
     email: str
     role: str
+    external_user_id: str | None = None
+    scopes: list[str] = Field(default_factory=list)
     is_active: bool
     auth_type: str
+    created_at: datetime
+
+
+class SessionSummaryResponse(BaseModel):
+    id: uuid.UUID
+    ip_address: str | None = None
+    user_agent: str | None = None
+    expires_at: datetime
+    revoked_at: datetime | None = None
     created_at: datetime
 
 
