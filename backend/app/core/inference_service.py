@@ -261,6 +261,7 @@ class CoreInferenceService:
             required_capabilities=req_caps,
             required_input_modalities=req_mods,
             max_tokens=max_tokens,
+            usage_mode="auto" if routing_decision is not None else "manual",
         )
 
     async def chat_completion(

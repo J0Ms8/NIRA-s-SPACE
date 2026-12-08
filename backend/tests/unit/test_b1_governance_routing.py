@@ -10,6 +10,15 @@ from sqlalchemy import update
 from app.config.model_profiles import GPUAssignment, ModelModalities
 from app.config.settings import Settings
 from app.core.inference_service import CoreInferenceService
+from app.core.registry.onboarding import (
+    AdminApprovalRequest,
+    DependencyCheckResult,
+    DetectedModelArtifact,
+    ModelManifestSpec,
+    ModelValidationReport,
+    ResourceCheckResult,
+    RuntimeCompatibilityResult,
+)
 from app.core.registry.schemas import (
     AvailabilityStatus,
     DownloadStatus,
@@ -517,3 +526,214 @@ async def test_post_selection_state_change_race_blocks_execution(tmp_path: Path)
     finally:
         await mgr.close_all()
         await engine.dispose()
+
+
+async def test_usage_mode_invalid_config_unsupported_runtime_and_zero_fallback(
+    tmp_path: Path,
+) -> None:
+    calls: list[str] = []
+    engine, sf, mgr, registry, selector, core = await _setup_env(
+        tmp_path, available_models=["qwen2.5:0.5b"], call_counter=calls
+    )
+    actor = AuthActor(
+        user_id=uuid.uuid4(),
+        email="modes@example.com",
+        role="user",
+        auth_type="jwt",
+        api_key_id=None,
+        scopes=["*"],
+        rate_limit_rpm=60,
+    )
+    try:
+        async with sf() as db:
+            await registry.register_model(
+                db,
+                _req(
+                    "auto-only",
+                    priority=95,
+                    enabled=True,
+                    download_status="downloaded",
+                    validation_status="validated",
+                    availability_status="available",
+                    inference_config={"usage_mode": "auto"},
+                ),
+            )
+            await registry.register_model(
+                db,
+                _req(
+                    "manual-only",
+                    priority=99,
+                    enabled=True,
+                    download_status="downloaded",
+                    validation_status="validated",
+                    availability_status="available",
+                    inference_config={"usage_mode": "manual"},
+                ),
+            )
+            await registry.register_model(
+                db,
+                _req(
+                    "bad-cfg",
+                    priority=98,
+                    enabled=True,
+                    download_status="downloaded",
+                    validation_status="validated",
+                    availability_status="available",
+                    inference_config={"usage_mode": "broken_value"},
+                ),
+            )
+            await registry.register_model(
+                db,
+                _req(
+                    "unsupported-diffusers",
+                    runtime="diffusers",
+                    model_name="Qwen/Qwen-Image-2512",
+                    endpoint="http://diffusers:8010",
+                    input_mods=["text"],
+                    output_mods=["image"],
+                    caps=["text", "chat", "image_generation"],
+                    context_window=None,
+                    enabled=True,
+                    download_status="downloaded",
+                    validation_status="validated",
+                    availability_status="available",
+                ),
+            )
+            await registry.register_model(
+                db,
+                _req(
+                    "failed-state",
+                    enabled=True,
+                    download_status="failed",
+                    validation_status="failed",
+                    availability_status="failed",
+                ),
+            )
+            await registry.register_model(
+                db,
+                _req(
+                    "unavailable-state",
+                    enabled=True,
+                    download_status="downloaded",
+                    validation_status="validated",
+                    availability_status="unavailable",
+                ),
+            )
+            await registry.check_health(db)
+            # Mark unsupported-diffusers healthy in DB to isolate adapter runtime check
+            await db.execute(
+                update(ModelRecordORM)
+                .where(ModelRecordORM.id == "unsupported-diffusers")
+                .values(runtime_available=True, health_status="healthy")
+            )
+            await db.commit()
+
+            # Automatic routing picks auto-only and skips manual-only (even with priority=99)
+            dec = await selector.select(db, analysis=_text_analysis(), message_preview="Hola")
+            assert dec.execution_supported is True
+            assert dec.selected_model == "auto-only"
+
+            # Manual selection rejects auto-only, bad-cfg, unsupported-diffusers, failed/unavail
+            with pytest.raises(RuntimeUnavailableError, match="does not permit 'manual'"):
+                await registry.resolve_model(
+                    db,
+                    requested_model="auto-only",
+                    required_capabilities=["chat"],
+                    required_input_modalities=["text"],
+                )
+            with pytest.raises(RuntimeUnavailableError, match="invalid execution usage_mode"):
+                await registry.resolve_model(
+                    db,
+                    requested_model="bad-cfg",
+                    required_capabilities=["chat"],
+                    required_input_modalities=["text"],
+                )
+            with pytest.raises(RuntimeUnavailableError, match="unsupported runtime"):
+                await registry.resolve_model(
+                    db,
+                    requested_model="unsupported-diffusers",
+                    required_capabilities=["chat"],
+                    required_input_modalities=["text"],
+                )
+            for state_id in ("failed-state", "unavailable-state"):
+                with pytest.raises(RuntimeUnavailableError):
+                    await registry.resolve_model(
+                        db,
+                        requested_model=state_id,
+                        required_capabilities=["chat"],
+                        required_input_modalities=["text"],
+                    )
+
+            # Manual selection succeeds on manual-only
+            _row, resp, _routing = await core.chat_completion(
+                db,
+                actor=actor,
+                requested_model="manual-only",
+                messages=[ChatMessage(role="user", content="Hola manual")],
+            )
+            assert resp.content == "ok"
+            assert calls == ["qwen2.5:0.5b"]
+
+            # Disabling auto-only leaves zero auto-eligible candidates -> deterministic unsupported
+            await registry.disable_or_delete_model(db, "auto-only")
+            await db.commit()
+            zero_dec = await selector.select(db, analysis=_text_analysis(), message_preview="Hola")
+            assert zero_dec.execution_supported is False
+            assert zero_dec.selected_model is None
+            assert zero_dec.fallback.occurred is False
+    finally:
+        await mgr.close_all()
+        await engine.dispose()
+
+
+def test_onboarding_contracts_cover_multimodal_families() -> None:
+    for rt, model_id, in_mods, out_mods, ctx in (
+        ("diffusers", "qwen-image-2512", ["text"], ["image"], None),
+        ("wan2.2-pytorch", "wan2-2-ti2v-5b", ["text", "image"], ["video"], None),
+        ("qwen-asr", "qwen3-asr-1-7b", ["audio"], ["text"], None),
+        ("sentence-transformers", "qwen3-reranker-8b", ["text"], ["ranking"], 32768),
+    ):
+        artifact = DetectedModelArtifact(
+            model_name=model_id,
+            source_path=f"/models/{model_id}",
+            quantization="BF16",
+            artifact_size_gb=12.0,
+            manifest_present=True,
+        )
+        manifest = ModelManifestSpec(
+            model_id=model_id,
+            name=f"Model {model_id}",
+            model_family="multimodal",
+            provider="huggingface",
+            runtime=rt,  # type: ignore[arg-type]
+            runtime_model_id=f"org/{model_id}",
+            modalities=ModelModalities(input=in_mods, output=out_mods),
+            recommended_vram_gb=24.0,
+            gpu_assignment=GPUAssignment(device_ids=[1], tensor_parallel_size=1, max_vram_gb=141.0),
+            context_window=ctx,
+        )
+        compat = RuntimeCompatibilityResult(
+            runtime=rt,  # type: ignore[arg-type]
+            compatible=True,
+            supported_by_active_adapter=False,
+        )
+        deps = DependencyCheckResult(runtime=rt, passed=True)  # type: ignore[arg-type]
+        res = ResourceCheckResult(
+            passed=True, required_vram_gb=24.0, available_vram_gb=126.9, target_device_ids=[1]
+        )
+        report = ModelValidationReport(
+            model_id=model_id,
+            runtime=rt,  # type: ignore[arg-type]
+            load_ok=True,
+            inference_ok=True,
+            measured_vram_gb=22.5,
+            verdict="passed",
+        )
+        approval = AdminApprovalRequest(model_id=model_id, validation_report=report)
+
+        assert artifact.manifest_present is True
+        assert manifest.usage_mode == "both"
+        assert compat.compatible is True
+        assert deps.passed is True
+        assert res.passed is True
+        assert approval.approved is False

@@ -20,7 +20,16 @@ SupportedRuntime = Literal[
 ]
 DownloadStatus = Literal["not_downloaded", "downloading", "downloaded", "failed"]
 ValidationStatus = Literal["unvalidated", "validating", "validated", "failed"]
-AvailabilityStatus = Literal["catalogued", "downloaded", "validated", "available", "disabled"]
+AvailabilityStatus = Literal[
+    "catalogued",
+    "downloaded",
+    "validated",
+    "available",
+    "unavailable",
+    "failed",
+    "disabled",
+]
+UsageMode = Literal["both", "auto", "manual"]
 
 
 class ModelRegisterRequest(BaseModel):

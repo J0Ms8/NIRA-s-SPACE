@@ -54,13 +54,40 @@ def _resolve_endpoint_placeholders(raw: str, settings: Settings) -> str:
     )
 
 
+def get_model_usage_mode(row: ModelRecordORM) -> tuple[str, bool]:
+    """Return (resolved_usage_mode, config_valid) from inference_config."""
+    cfg = dict(row.inference_config or {})
+    raw_mode = cfg.get("usage_mode", "both")
+    if not isinstance(raw_mode, str):
+        return (str(raw_mode), False)
+    mode = raw_mode.strip().lower()
+    if mode not in ("both", "auto", "manual"):
+        return (mode, False)
+
+    allow_auto = cfg.get("allow_auto")
+    allow_manual = cfg.get("allow_manual")
+    if allow_auto is False and allow_manual is False:
+        return ("none", False)
+    if allow_auto is False:
+        if mode == "auto":
+            return ("conflict", False)
+        mode = "manual"
+    elif allow_manual is False:
+        if mode == "manual":
+            return ("conflict", False)
+        mode = "auto"
+    return (mode, True)
+
+
 def is_model_governance_routable(row: ModelRecordORM) -> bool:
     """Return True only when governance, operational health, and resource invariants all pass."""
     cfg = dict(row.inference_config or {})
     if bool(cfg.get("execution_restricted", False)) or bool(cfg.get("restricted_reason")):
         return False
+    _, usage_cfg_ok = get_model_usage_mode(row)
     return bool(
-        row.enabled
+        usage_cfg_ok
+        and row.enabled
         and row.download_status == "downloaded"
         and row.validation_status == "validated"
         and row.availability_status == "available"
@@ -68,6 +95,7 @@ def is_model_governance_routable(row: ModelRecordORM) -> bool:
         and row.health_status == "healthy"
         and row.status != "disabled"
         and bool((row.endpoint or "").strip())
+        and bool((row.runtime_model_id or "").strip())
         and row.max_concurrency >= 1
     )
 
@@ -579,8 +607,9 @@ class ModelRegistryService:
         required_input_modalities: list[str] | None = None,
         required_output_modalities: list[str] | None = None,
         max_tokens: int | None = None,
+        usage_mode: str | None = None,
     ) -> tuple[bool, list[str]]:
-        """Verify governance, runtime, resource, restriction, and capability eligibility."""
+        """Verify governance, runtime, config, mode, resource, and capability eligibility."""
         reasons: list[str] = []
 
         if not row.enabled or row.status == "disabled":
@@ -600,10 +629,25 @@ class ModelRegistryService:
             reasons.append(f"unsupported runtime {row.runtime!r} in active adapter manager")
         if not (row.endpoint or "").strip():
             reasons.append("missing runtime endpoint")
+        if not (row.runtime_model_id or "").strip():
+            reasons.append("missing runtime_model_id")
+
+        try:
+            ModelModalities.model_validate(row.modalities)
+        except Exception as exc:
+            reasons.append(f"invalid modalities config: {exc}")
 
         cfg = dict(row.inference_config or {})
         if bool(cfg.get("execution_restricted", False)) or bool(cfg.get("restricted_reason")):
             reasons.append(str(cfg.get("restricted_reason") or "execution_restricted"))
+
+        model_mode, mode_ok = get_model_usage_mode(row)
+        if not mode_ok:
+            reasons.append(f"invalid execution usage_mode configuration ({model_mode!r})")
+        elif usage_mode in ("auto", "manual") and model_mode != "both" and model_mode != usage_mode:
+            reasons.append(
+                f"model usage_mode={model_mode!r} does not permit {usage_mode!r} execution"
+            )
 
         try:
             gpu = GPUAssignment.model_validate(row.gpu_assignment)
@@ -680,6 +724,7 @@ class ModelRegistryService:
         required_input_modalities: list[str] | None = None,
         required_output_modalities: list[str] | None = None,
         max_tokens: int | None = None,
+        usage_mode: str | None = None,
     ) -> ModelRecordORM:
         """Re-verify fresh DB governance, runtime, capabilities, and resources right before run."""
         row = await db.get(ModelRecordORM, model_id, populate_existing=True)
@@ -699,6 +744,7 @@ class ModelRegistryService:
             required_input_modalities=None,
             required_output_modalities=None,
             max_tokens=None,
+            usage_mode=usage_mode,
         )
         if not base_eligible:
             raise RuntimeUnavailableError(
@@ -740,6 +786,7 @@ class ModelRegistryService:
             required_input_modalities=required_input_modalities,
             required_output_modalities=required_output_modalities,
             max_tokens=max_tokens,
+            usage_mode=usage_mode,
         )
         if not eligible:
             raise RuntimeUnavailableError(
@@ -764,6 +811,7 @@ class ModelRegistryService:
                     required_capabilities=required_capabilities,
                     required_input_modalities=required_input_modalities,
                     max_tokens=max_tokens,
+                    usage_mode="auto",
                 )
                 if eligible:
                     return candidate
@@ -793,4 +841,5 @@ class ModelRegistryService:
             required_capabilities=required_capabilities,
             required_input_modalities=required_input_modalities,
             max_tokens=max_tokens,
+            usage_mode="manual",
         )

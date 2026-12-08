@@ -83,6 +83,7 @@ class ModelSelector:
             required_capabilities=required_caps,
             required_input_modalities=required_mods,
             max_tokens=max_tokens,
+            usage_mode="auto",
         )
         return eligible
 
@@ -177,6 +178,7 @@ class ModelSelector:
                 required_capabilities=hard_caps,
                 required_input_modalities=input_mods,
                 max_tokens=max_tokens,
+                usage_mode="auto",
             )
             candidates_summary.append(_candidate_summary(m, eligibility_reasons=reasons))
 
