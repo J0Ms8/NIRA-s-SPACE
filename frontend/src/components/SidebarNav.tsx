@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
+import niraIsotipo from "@/assets/nira-isotipo.png";
 
 interface NavItem {
   href: string;
@@ -56,33 +57,63 @@ const adminNav: NavItem[] = [
   },
 ];
 
-export function SidebarNav() {
+interface SidebarNavProps {
+  open?: boolean;
+  onClose?: () => void;
+}
+
+export function SidebarNav({ open = false, onClose }: SidebarNavProps) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, isAuthenticated, isAdmin, logout } = useAuth();
 
   async function handleSignOut() {
     await logout();
+    onClose?.();
     router.push("/auth");
   }
 
-  return (
-    <aside className="w-64 shrink-0 border-r border-zinc-800 bg-zinc-950/95 p-5 flex flex-col justify-between">
+  const sidebarContent = (
+    <>
       <div className="space-y-6">
-        <div>
-          <Link href="/" className="flex items-center gap-2.5">
-            <span className="h-2.5 w-2.5 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.6)]" />
-            <span className="text-sm font-semibold tracking-wider text-zinc-100 uppercase">
-              NIRA SPACE
-            </span>
-          </Link>
-          <p className="mt-1 text-xs text-zinc-500">
-            Multimodal AI Execution Hub
-          </p>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <Link
+              href="/"
+              onClick={() => onClose?.()}
+              className="inline-flex items-center gap-3 rounded-lg p-1.5 -ml-1.5 focus-visible:outline-2 focus-visible:outline-[#FFD27A]"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={niraIsotipo.src}
+                width={niraIsotipo.width}
+                height={niraIsotipo.height}
+                alt="NIRA SPACE isotipo"
+                className="h-6 w-auto shrink-0 object-contain"
+              />
+              <span className="text-sm font-semibold tracking-[0.14em] text-[#F4F5F7] uppercase">
+                NIRA SPACE
+              </span>
+            </Link>
+            <p className="mt-1 text-xs text-[#A8ADB7]">
+              Multimodal AI Execution Hub
+            </p>
+          </div>
+
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close navigation menu"
+              className="lg:hidden rounded-lg border border-[#252832] bg-[#17191F] px-2 py-1 text-xs text-[#A8ADB7] hover:text-[#F4F5F7]"
+            >
+              ×
+            </button>
+          )}
         </div>
 
         <nav className="space-y-1" aria-label="Workspace">
-          <p className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+          <p className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-[#A8ADB7]/80">
             Workspace
           </p>
           {workspaceNav.map((item) => {
@@ -93,10 +124,11 @@ export function SidebarNav() {
               <Link
                 key={item.href}
                 href={item.href}
+                onClick={() => onClose?.()}
                 className={`flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-colors ${
                   active
-                    ? "bg-cyan-950/60 text-cyan-200 border border-cyan-800/50 font-medium"
-                    : "text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100 border border-transparent"
+                    ? "bg-[#252832] text-[#FFD27A] border border-[#EAB04D]/45 font-medium shadow-[inset_2px_0_0_#EAB04D]"
+                    : "text-[#A8ADB7] hover:bg-[#17191F] hover:text-[#F4F5F7] border border-transparent"
                 }`}
               >
                 <span>{item.label}</span>
@@ -107,7 +139,7 @@ export function SidebarNav() {
 
         {isAdmin && (
           <nav className="space-y-1" aria-label="Admin Console">
-            <p className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-amber-400/80">
+            <p className="px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-[#EAB04D]">
               Admin Console
             </p>
             {adminNav.map((item) => {
@@ -118,10 +150,11 @@ export function SidebarNav() {
                 <Link
                   key={item.href}
                   href={item.href}
+                  onClick={() => onClose?.()}
                   className={`flex items-center justify-between rounded-lg px-3 py-2 text-sm transition-colors ${
                     active
-                      ? "bg-amber-950/50 text-amber-200 border border-amber-700/50 font-medium"
-                      : "text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100 border border-transparent"
+                      ? "bg-[#17191F] text-[#FFD27A] border border-[#EAB04D]/45 font-medium shadow-[inset_2px_0_0_#EAB04D]"
+                      : "text-[#A8ADB7] hover:bg-[#17191F] hover:text-[#F4F5F7] border border-transparent"
                   }`}
                 >
                   <span>{item.label}</span>
@@ -134,16 +167,19 @@ export function SidebarNav() {
 
       <div className="space-y-3">
         {isAuthenticated && user ? (
-          <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-3 space-y-2.5">
+          <div className="rounded-xl border border-[#252832] bg-[#17191F] p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-xs font-medium text-zinc-200" title={user.email}>
+              <span
+                className="truncate text-xs font-medium text-[#F4F5F7]"
+                title={user.email}
+              >
                 {user.email}
               </span>
               <span
                 className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${
                   user.role === "admin"
-                    ? "border-amber-700/60 bg-amber-950/60 text-amber-300"
-                    : "border-cyan-800/60 bg-cyan-950/60 text-cyan-300"
+                    ? "border-[#EAB04D]/50 bg-[#EAB04D]/15 text-[#FFD27A]"
+                    : "border-[#252832] bg-[#252832] text-[#A8ADB7]"
                 }`}
               >
                 {user.role}
@@ -152,7 +188,7 @@ export function SidebarNav() {
             <button
               type="button"
               onClick={() => void handleSignOut()}
-              className="w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100 transition-colors"
+              className="w-full rounded-lg border border-[#252832] bg-[#08090C] px-3 py-1.5 text-xs font-medium text-[#A8ADB7] hover:bg-[#252832] hover:text-[#F4F5F7] transition-colors"
             >
               Sign Out
             </button>
@@ -160,12 +196,35 @@ export function SidebarNav() {
         ) : (
           <Link
             href="/auth"
-            className="block w-full rounded-lg bg-cyan-500 px-3 py-2 text-center text-xs font-semibold text-zinc-950 hover:bg-cyan-400"
+            onClick={() => onClose?.()}
+            className="nira-gold-cta block w-full rounded-lg px-3 py-2 text-center text-xs font-semibold"
           >
             Sign In
           </Link>
         )}
       </div>
-    </aside>
+    </>
+  );
+
+  return (
+    <>
+      <aside className="hidden lg:flex w-64 shrink-0 border-r border-[#252832] bg-[#08090C] p-5 flex-col justify-between">
+        {sidebarContent}
+      </aside>
+
+      {open && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <button
+            type="button"
+            aria-label="Close navigation backdrop"
+            onClick={onClose}
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          />
+          <aside className="relative z-10 w-72 max-w-[85vw] h-full border-r border-[#252832] bg-[#08090C] p-5 flex flex-col justify-between shadow-2xl overflow-y-auto">
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+    </>
   );
 }

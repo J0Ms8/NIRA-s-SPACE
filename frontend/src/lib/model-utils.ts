@@ -38,10 +38,17 @@ export function getResolvedUsageMode(
 
 /**
  * Strict manual selector filter:
- * Never expose unavailable/non-routable models or auto-only models in Manual mode.
+ * Never expose disabled, unavailable/non-routable, restricted, or auto-only models in Manual mode.
  */
 export function isManualSelectableModel(model: ModelPublicResponse): boolean {
-  if (!model.routable) return false;
+  if (!model.routable || !model.enabled) return false;
+  if (model.availability_status && model.availability_status !== "available") {
+    return false;
+  }
+  const cfg = model.inference_config ?? {};
+  if (cfg.execution_restricted === true || Boolean(cfg.restricted_reason)) {
+    return false;
+  }
   const mode = getResolvedUsageMode(model);
   return mode === "both" || mode === "manual";
 }
@@ -50,6 +57,42 @@ export function filterManualSelectableModels(
   models: ModelPublicResponse[]
 ): ModelPublicResponse[] {
   return models.filter(isManualSelectableModel);
+}
+
+/**
+ * Returns concise, deduplicated capability tags backed by verified `capability_flags`
+ * (falling back to `model.capabilities` when flags are omitted).
+ */
+export function getVerifiedCapabilitiesList(model: ModelPublicResponse): string[] {
+  const flags = model.capability_flags;
+  if (flags && typeof flags === "object") {
+    const ordered: Array<[keyof typeof flags, string]> = [
+      ["chat", "chat"],
+      ["vision", "vision"],
+      ["code", "code"],
+      ["reasoning", "reasoning"],
+      ["tool_calling", "tools"],
+      ["json_mode", "json"],
+      ["embeddings", "embeddings"],
+      ["streaming", "streaming"],
+    ];
+    const active = ordered
+      .filter(([key]) => Boolean(flags[key]))
+      .map(([, label]) => label);
+    if (active.length > 0) {
+      return active;
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of model.capabilities ?? []) {
+    const clean = raw.trim().toLowerCase();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
 }
 
 export function getNonRoutableReasons(model: ModelPublicResponse): string[] {

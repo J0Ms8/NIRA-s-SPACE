@@ -3,7 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, niraApi, streamChatCompletion } from "@/lib/api";
 import { filterManualSelectableModels } from "@/lib/model-utils";
+import { ComposerModelSelector } from "@/components/chat/ComposerModelSelector";
 import { RoutingDecisionPanel } from "@/components/chat/RoutingDecisionPanel";
+import niraIsotipo from "@/assets/nira-isotipo.png";
 import type {
   ChatMessageRecord,
   Conversation,
@@ -89,6 +91,7 @@ export function ChatWorkspace() {
 
   const [showVaultPicker, setShowVaultPicker] = useState(false);
   const [showMemoryDrawer, setShowMemoryDrawer] = useState(false);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [previewDecision, setPreviewDecision] = useState<RoutingDecision | null>(
     null
   );
@@ -553,120 +556,174 @@ export function ChatWorkspace() {
     abortRef.current?.abort();
   }
 
-  return (
-    <div className="flex flex-1 min-h-0 overflow-hidden bg-zinc-950">
-      {/* Left Conversation History Sidebar */}
-      <section className="w-72 shrink-0 border-r border-zinc-800 bg-zinc-950/80 flex flex-col">
-        <div className="p-4 border-b border-zinc-800 flex items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-            Conversations
-          </h2>
+  const selectedManualModel =
+    manualSelectableModels.find((m) => m.model_id === selectedModelId) ?? null;
+
+  const conversationSidebarContent = (
+    <>
+      <div className="p-4 border-b border-[#252832] flex items-center justify-between gap-2">
+        <h2 className="text-xs font-semibold uppercase tracking-wider text-[#A8ADB7]">
+          Conversations
+        </h2>
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => void handleNewChat()}
-            className="rounded-lg bg-cyan-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-cyan-400"
+            onClick={() => {
+              setShowHistoryDrawer(false);
+              void handleNewChat();
+            }}
+            className="nira-gold-cta rounded-lg px-2.5 py-1.5 text-xs font-semibold"
           >
             + New Chat
           </button>
+          {showHistoryDrawer && (
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(false)}
+              aria-label="Close conversation history"
+              className="xl:hidden rounded-lg border border-[#252832] bg-[#17191F] px-2 py-1 text-xs text-[#A8ADB7] hover:text-[#F4F5F7]"
+            >
+              ×
+            </button>
+          )}
         </div>
+      </div>
 
-        <div className="flex-1 overflow-y-auto p-2 space-y-1">
-          {!conversationsSupported && (
-            <div className="rounded-lg border border-amber-800/50 bg-amber-950/20 p-3 text-[11px] text-amber-200">
-              Server conversation history endpoint not mounted — running in active turn mode.
-            </div>
-          )}
+      <div className="flex-1 overflow-y-auto p-2 space-y-1">
+        {!conversationsSupported && (
+          <div className="rounded-lg border border-amber-800/50 bg-amber-950/20 p-3 text-[11px] text-amber-200">
+            Server conversation history endpoint not mounted — running in active turn mode.
+          </div>
+        )}
 
-          {loadingInit && (
-            <p className="p-3 text-xs text-zinc-500">Loading workspace...</p>
-          )}
+        {loadingInit && (
+          <p className="p-3 text-xs text-[#A8ADB7]">Loading workspace...</p>
+        )}
 
-          {conversations.map((conv) => {
-            const isActive = conv.id === activeConvId;
-            const isRenaming = renamingConvId === conv.id;
-            return (
-              <div
-                key={conv.id}
-                className={`group rounded-lg border px-3 py-2 transition-colors ${
-                  isActive
-                    ? "border-cyan-800/60 bg-cyan-950/30"
-                    : "border-transparent hover:bg-zinc-900/70"
-                }`}
-              >
-                {isRenaming ? (
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void handleRenameSubmit(conv.id);
+        {conversations.map((conv) => {
+          const isActive = conv.id === activeConvId;
+          const isRenaming = renamingConvId === conv.id;
+          return (
+            <div
+              key={conv.id}
+              className={`group rounded-lg border px-3 py-2 transition-colors ${
+                isActive
+                  ? "border-[#EAB04D]/45 bg-[#17191F]"
+                  : "border-transparent hover:bg-[#17191F]/70"
+              }`}
+            >
+              {isRenaming ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRenameSubmit(conv.id);
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onBlur={() => void handleRenameSubmit(conv.id)}
+                    className="w-full rounded border border-[#EAB04D] bg-[#08090C] px-2 py-1 text-xs text-[#F4F5F7] focus:outline-none"
+                  />
+                </form>
+              ) : (
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowHistoryDrawer(false);
+                      void loadConversation(conv.id);
                     }}
-                    className="flex items-center gap-1"
+                    className="flex-1 text-left min-w-0"
                   >
-                    <input
-                      type="text"
-                      autoFocus
-                      value={renameDraft}
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onBlur={() => void handleRenameSubmit(conv.id)}
-                      className="w-full rounded border border-cyan-600 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 focus:outline-none"
-                    />
-                  </form>
-                ) : (
-                  <div className="flex items-start justify-between gap-2">
+                    <p
+                      className={`truncate text-xs font-medium ${
+                        isActive ? "text-[#FFD27A]" : "text-[#F4F5F7]"
+                      }`}
+                    >
+                      {conv.title || "Untitled conversation"}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#A8ADB7]/80">
+                      {conv.default_mode}
+                      {conv.default_model_id ? ` · ${conv.default_model_id}` : ""}
+                    </p>
+                  </button>
+                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
                     <button
                       type="button"
-                      onClick={() => void loadConversation(conv.id)}
-                      className="flex-1 text-left min-w-0"
+                      title="Rename"
+                      onClick={() => {
+                        setRenamingConvId(conv.id);
+                        setRenameDraft(conv.title ?? "");
+                      }}
+                      className="rounded px-1 py-0.5 text-[10px] text-[#A8ADB7] hover:bg-[#252832] hover:text-[#F4F5F7]"
                     >
-                      <p className="truncate text-xs font-medium text-zinc-100">
-                        {conv.title || "Untitled conversation"}
-                      </p>
-                      <p className="mt-0.5 font-mono text-[10px] text-zinc-500">
-                        {conv.default_mode}
-                        {conv.default_model_id ? ` · ${conv.default_model_id}` : ""}
-                      </p>
+                      Edit
                     </button>
-                    <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-                      <button
-                        type="button"
-                        title="Rename"
-                        onClick={() => {
-                          setRenamingConvId(conv.id);
-                          setRenameDraft(conv.title ?? "");
-                        }}
-                        className="rounded px-1 py-0.5 text-[10px] text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        title="Delete"
-                        onClick={() => void handleDeleteConversation(conv.id)}
-                        className="rounded px-1 py-0.5 text-[10px] text-rose-400 hover:bg-rose-950/60"
-                      >
-                        Del
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      title="Delete"
+                      onClick={() => void handleDeleteConversation(conv.id)}
+                      className="rounded px-1 py-0.5 text-[10px] text-rose-400 hover:bg-rose-950/60"
+                    >
+                      Del
+                    </button>
                   </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="flex flex-1 min-h-0 overflow-hidden bg-[#08090C] text-[#F4F5F7]">
+      {/* Desktop Conversation History Sidebar */}
+      <section className="hidden xl:flex w-72 shrink-0 border-r border-[#252832] bg-[#08090C] flex-col">
+        {conversationSidebarContent}
       </section>
 
+      {/* Tablet / Mobile Conversation History Drawer */}
+      {showHistoryDrawer && (
+        <div className="fixed inset-0 z-50 xl:hidden flex">
+          <button
+            type="button"
+            aria-label="Close conversation drawer backdrop"
+            onClick={() => setShowHistoryDrawer(false)}
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          />
+          <aside className="relative z-10 w-80 max-w-[85vw] h-full border-r border-[#252832] bg-[#08090C] flex flex-col shadow-2xl">
+            {conversationSidebarContent}
+          </aside>
+        </div>
+      )}
+
       {/* Main Chat Panel */}
-      <section className="flex-1 min-w-0 flex flex-col">
-        {/* Top Controls Bar */}
-        <header className="border-b border-zinc-800 bg-zinc-950/90 px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+      <section className="flex-1 min-w-0 flex flex-col nira-nocturnal-canvas">
+        {/* Top Controls Bar (Mode + Routing Status + Context Controls; Model Selector relocated to bottom composer) */}
+        <header className="border-b border-[#252832] bg-[#08090C]/90 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(true)}
+              className="xl:hidden rounded-lg border border-[#252832] bg-[#17191F] px-2.5 py-1.5 text-xs font-medium text-[#F4F5F7] hover:border-[#EAB04D]/50 transition-colors"
+            >
+              History
+            </button>
+
+            <div className="inline-flex rounded-xl border border-[#252832] bg-[#17191F] p-0.5">
               <button
                 type="button"
                 onClick={() => setMode("auto")}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
                   mode === "auto"
-                    ? "bg-cyan-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#EAB04D] text-[#08090C] font-semibold"
+                    : "text-[#A8ADB7] hover:text-[#F4F5F7]"
                 }`}
               >
                 Auto (nira-auto)
@@ -674,51 +731,44 @@ export function ChatWorkspace() {
               <button
                 type="button"
                 onClick={() => setMode("manual")}
-                className={`rounded-md px-3 py-1 text-xs font-medium transition-colors ${
+                className={`rounded-lg px-3 py-1 text-xs font-medium transition-colors ${
                   mode === "manual"
-                    ? "bg-cyan-500 text-zinc-950"
-                    : "text-zinc-400 hover:text-zinc-200"
+                    ? "bg-[#EAB04D] text-[#08090C] font-semibold"
+                    : "text-[#A8ADB7] hover:text-[#F4F5F7]"
                 }`}
               >
                 Manual
               </button>
             </div>
 
-            {mode === "manual" ? (
-              manualSelectableModels.length > 0 ? (
-                <select
-                  aria-label="Manual Model Selector"
-                  value={selectedModelId}
-                  onChange={(e) => setSelectedModelId(e.target.value)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-100 focus:border-cyan-500 focus:outline-none"
-                >
-                  {manualSelectableModels.map((m) => (
-                    <option key={m.model_id} value={m.model_id}>
-                      {m.name} ({m.runtime})
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <span className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-3 py-1.5 text-xs text-amber-200">
-                  No routable manual models available
-                </span>
-              )
-            ) : (
-              <span className="text-xs text-zinc-400">
+            {mode === "auto" ? (
+              <span className="hidden md:inline-flex items-center gap-2 text-xs text-[#A8ADB7] truncate">
+                <span className="h-1.5 w-1.5 rounded-full bg-[#EAB04D] shrink-0" />
                 Intelligent routing via Laya + capability verification
+              </span>
+            ) : selectedManualModel ? (
+              <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-[#A8ADB7] truncate">
+                <span>Manual:</span>
+                <span className="rounded border border-[#252832] bg-[#17191F] px-2 py-0.5 font-mono text-[11px] text-[#FFD27A] truncate max-w-[180px]">
+                  {selectedManualModel.name}
+                </span>
+              </span>
+            ) : (
+              <span className="rounded-lg border border-amber-800/60 bg-amber-950/30 px-2.5 py-1 text-[11px] text-amber-200">
+                No routable manual models available
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-3">
-            <label className="flex items-center gap-1.5 text-xs text-zinc-300 cursor-pointer">
+            <label className="flex items-center gap-1.5 text-xs text-[#A8ADB7] hover:text-[#F4F5F7] cursor-pointer">
               <input
                 type="checkbox"
                 checked={useServerContext}
                 onChange={(e) => setUseServerContext(e.target.checked)}
-                className="rounded border-zinc-700 bg-zinc-950 text-cyan-500"
+                className="rounded border-[#252832] bg-[#17191F] accent-[#EAB04D]"
               />
-              Server Context
+              <span>Server Context</span>
             </label>
 
             {activeConvDetail &&
@@ -728,7 +778,7 @@ export function ChatWorkspace() {
                 <button
                   type="button"
                   onClick={() => setShowMemoryDrawer((v) => !v)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 hover:bg-zinc-800"
+                  className="rounded-lg border border-[#252832] bg-[#17191F] px-2.5 py-1 text-xs text-[#F4F5F7] hover:border-[#EAB04D]/50 transition-colors"
                 >
                   {showMemoryDrawer ? "Hide Memory" : "Server Memory"}
                 </button>
@@ -738,21 +788,23 @@ export function ChatWorkspace() {
 
         {/* Server Summary & Structured Memory Drawer */}
         {showMemoryDrawer && activeConvDetail && (
-          <div className="border-b border-zinc-800 bg-zinc-900/50 px-6 py-3 space-y-2 text-xs">
+          <div className="border-b border-[#252832] bg-[#17191F]/80 px-4 sm:px-6 py-3 space-y-2 text-xs">
             {activeConvDetail.summary_text && (
               <div>
-                <p className="font-semibold uppercase text-[10px] text-zinc-400">
+                <p className="font-semibold uppercase text-[10px] text-[#A8ADB7]">
                   Conversation Summary
                 </p>
-                <p className="mt-1 text-zinc-200">{activeConvDetail.summary_text}</p>
+                <p className="mt-1 text-[#F4F5F7]">
+                  {activeConvDetail.summary_text}
+                </p>
               </div>
             )}
             {Object.keys(activeConvDetail.structured_memory ?? {}).length > 0 && (
               <div>
-                <p className="font-semibold uppercase text-[10px] text-zinc-400">
+                <p className="font-semibold uppercase text-[10px] text-[#A8ADB7]">
                   Structured Memory
                 </p>
-                <pre className="mt-1 max-h-32 overflow-auto rounded bg-zinc-950 p-2 font-mono text-[11px] text-cyan-200">
+                <pre className="mt-1 max-h-32 overflow-auto rounded border border-[#252832] bg-[#08090C] p-2 font-mono text-[11px] text-[#FFD27A]">
                   {JSON.stringify(activeConvDetail.structured_memory, null, 2)}
                 </pre>
               </div>
@@ -761,25 +813,35 @@ export function ChatWorkspace() {
         )}
 
         {bannerError && (
-          <div className="mx-6 mt-3 rounded-xl border border-rose-800/70 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
+          <div className="mx-4 sm:mx-6 mt-3 rounded-xl border border-rose-800/70 bg-rose-950/40 px-4 py-2.5 text-xs text-rose-200">
             {bannerError}
           </div>
         )}
 
         {/* Message Timeline */}
-        <div className="flex-1 overflow-y-auto px-6 py-6 space-y-5">
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5">
           {loadingMessages && (
-            <div className="text-xs text-zinc-500">Loading messages...</div>
+            <div className="text-xs text-[#A8ADB7]">Loading messages...</div>
           )}
 
           {!loadingMessages && turns.length === 0 && (
-            <div className="mx-auto max-w-xl rounded-2xl border border-zinc-800 bg-zinc-900/40 p-8 text-center space-y-2 mt-8">
-              <h2 className="text-lg font-semibold text-zinc-100">
+            <div className="mx-auto max-w-xl rounded-2xl border border-[#252832] bg-[#17191F]/85 p-7 sm:p-8 text-center space-y-3 mt-4 sm:mt-10 shadow-[0_16px_48px_rgba(0,0,0,0.45)]">
+              <div className="inline-flex items-center justify-center rounded-xl border border-[#252832] bg-[#08090C]/70 p-3">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={niraIsotipo.src}
+                  width={niraIsotipo.width}
+                  height={niraIsotipo.height}
+                  alt="NIRA SPACE isotipo"
+                  className="h-9 w-auto object-contain"
+                />
+              </div>
+              <h2 className="text-lg font-semibold tracking-wide text-[#F4F5F7]">
                 NIRA SPACE Workspace
               </h2>
-              <p className="text-sm text-zinc-400">
+              <p className="text-sm leading-5 text-[#A8ADB7]">
                 Start a conversation using{" "}
-                <span className="font-mono text-cyan-300">
+                <span className="font-mono text-[#FFD27A]">
                   {mode === "auto"
                     ? "nira-auto"
                     : selectedModelId || "manual model"}
@@ -832,27 +894,27 @@ export function ChatWorkspace() {
                 <div
                   className={`max-w-3xl w-full rounded-2xl border px-4 py-3.5 space-y-3 ${
                     turn.role === "user"
-                      ? "border-cyan-800/60 bg-cyan-950/30"
-                      : "border-zinc-800 bg-zinc-900/60"
+                      ? "border-[#EAB04D]/35 bg-[#17191F]"
+                      : "border-[#252832] bg-[#17191F]/70"
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-                    <span className="font-semibold uppercase tracking-wider text-zinc-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#A8ADB7]">
+                    <span className="font-semibold uppercase tracking-wider text-[#F4F5F7]">
                       {turn.role}
                     </span>
                     <div className="flex flex-wrap items-center gap-1.5 font-mono">
                       {turn.selectionMode && (
-                        <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
+                        <span className="rounded border border-[#252832] bg-[#08090C]/70 px-1.5 py-0.5 text-[10px] uppercase text-[#F4F5F7]">
                           {turn.selectionMode}
                         </span>
                       )}
                       {turn.modelId && (
-                        <span className="rounded border border-cyan-800/60 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                        <span className="rounded border border-[#EAB04D]/40 bg-[#EAB04D]/12 px-1.5 py-0.5 text-[10px] text-[#FFD27A]">
                           {turn.modelId}
                         </span>
                       )}
                       {turn.runtime && (
-                        <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                        <span className="rounded border border-[#252832] bg-[#08090C]/70 px-1.5 py-0.5 text-[10px] text-[#A8ADB7]">
                           {turn.runtime}
                         </span>
                       )}
@@ -874,19 +936,19 @@ export function ChatWorkspace() {
                         return (
                           <div
                             key={`${fId}-${idx}`}
-                            className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px]"
+                            className="inline-flex items-center gap-2 rounded-lg border border-[#252832] bg-[#08090C]/80 px-2.5 py-1 text-[11px]"
                           >
-                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                            <span className="rounded bg-[#252832] px-1.5 py-0.5 font-mono text-[10px] text-[#EAB04D]">
                               {art.modality || art.artifact_type}
                             </span>
-                            <span className="text-zinc-200">{label}</span>
+                            <span className="text-[#F4F5F7]">{label}</span>
                             {fId && (
                               <button
                                 type="button"
                                 onClick={() =>
                                   void handleDownloadArtifact(fId, label)
                                 }
-                                className="text-cyan-300 hover:text-cyan-200 underline"
+                                className="text-[#FFD27A] hover:text-[#EAB04D] underline"
                               >
                                 Download
                               </button>
@@ -897,10 +959,10 @@ export function ChatWorkspace() {
                     </div>
                   )}
 
-                  <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-100">
+                  <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#F4F5F7]">
                     {turn.content ||
                       (turn.isStreaming ? (
-                        <span className="text-zinc-500 animate-pulse">
+                        <span className="text-[#A8ADB7] animate-pulse">
                           Streaming response...
                         </span>
                       ) : null)}
@@ -919,7 +981,7 @@ export function ChatWorkspace() {
                       turn.executionId ||
                       turn.requestId ||
                       turn.externalOperationId) && (
-                      <div className="border-t border-zinc-800/80 pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-zinc-400">
+                      <div className="border-t border-[#252832] pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-[#A8ADB7]">
                         {usage && (
                           <span>
                             tokens: P {usage.prompt_tokens ?? "—"} / C{" "}
@@ -977,7 +1039,7 @@ export function ChatWorkspace() {
 
         {/* Route Preview Box */}
         {previewDecision && (
-          <div className="mx-6 mb-2">
+          <div className="mx-auto w-full max-w-4xl px-4 sm:px-6 mb-2">
             <RoutingDecisionPanel
               decision={previewDecision}
               defaultExpanded={true}
@@ -985,167 +1047,198 @@ export function ChatWorkspace() {
           </div>
         )}
 
-        {/* Composer */}
+        {/* Unified Bottom Composer */}
         <form
           onSubmit={(e) => void handleSend(e)}
-          className="border-t border-zinc-800 bg-zinc-950 p-4 space-y-3"
+          className="border-t border-[#252832]/80 bg-[#08090C]/90 px-4 py-3 sm:px-6 sm:py-4"
         >
-          {attachedFiles.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {attachedFiles.map((f) => (
-                <span
-                  key={f.id}
-                  className="inline-flex items-center gap-2 rounded-lg border border-cyan-800/60 bg-cyan-950/30 px-2.5 py-1 text-xs text-cyan-200"
-                >
-                  <span className="truncate max-w-[200px]">
-                    {f.original_filename}
-                  </span>
-                  <span className="font-mono text-[10px] text-cyan-400">
-                    {formatBytes(f.size_bytes)}
+          <div className="mx-auto w-full max-w-4xl space-y-2.5">
+            {showVaultPicker && (
+              <div className="rounded-xl border border-[#252832] bg-[#17191F] p-3 space-y-2 shadow-xl">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[#F4F5F7]">
+                    Attach from Files Vault
                   </span>
                   <button
                     type="button"
-                    onClick={() =>
-                      setAttachedFiles((prev) =>
-                        prev.filter((item) => item.id !== f.id)
-                      )
-                    }
-                    className="text-zinc-400 hover:text-zinc-100"
+                    onClick={() => setShowVaultPicker(false)}
+                    className="text-[#A8ADB7] hover:text-[#F4F5F7]"
                   >
-                    ×
+                    Close
                   </button>
-                </span>
-              ))}
-            </div>
-          )}
-
-          {showVaultPicker && (
-            <div className="rounded-xl border border-zinc-800 bg-zinc-900/90 p-3 space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-zinc-300">
-                  Attach from Files Vault
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowVaultPicker(false)}
-                  className="text-zinc-400 hover:text-zinc-200"
-                >
-                  Close
-                </button>
-              </div>
-              <div className="max-h-36 overflow-y-auto space-y-1">
-                {vaultFiles.map((vf) => {
-                  const selected = attachedFiles.some((a) => a.id === vf.id);
-                  return (
-                    <button
-                      key={vf.id}
-                      type="button"
-                      onClick={() => {
-                        setAttachedFiles((prev) =>
+                </div>
+                <div className="max-h-36 overflow-y-auto space-y-1">
+                  {vaultFiles.map((vf) => {
+                    const selected = attachedFiles.some((a) => a.id === vf.id);
+                    return (
+                      <button
+                        key={vf.id}
+                        type="button"
+                        onClick={() => {
+                          setAttachedFiles((prev) =>
+                            selected
+                              ? prev.filter((a) => a.id !== vf.id)
+                              : [...prev, vf]
+                          );
+                        }}
+                        className={`w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                           selected
-                            ? prev.filter((a) => a.id !== vf.id)
-                            : [...prev, vf]
-                        );
-                      }}
-                      className={`w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                        selected
-                          ? "bg-cyan-950/60 text-cyan-200 border border-cyan-800/60"
-                          : "hover:bg-zinc-800 text-zinc-300"
-                      }`}
+                            ? "bg-[#252832] text-[#FFD27A] border border-[#EAB04D]/45"
+                            : "hover:bg-[#252832]/60 text-[#F4F5F7]"
+                        }`}
+                      >
+                        <span className="truncate">{vf.original_filename}</span>
+                        <span className="font-mono text-[10px] text-[#A8ADB7]">
+                          {vf.artifact_type ?? vf.mime_type}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {vaultFiles.length === 0 && (
+                    <p className="text-xs text-[#A8ADB7]">
+                      No files in vault yet.
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="nira-composer-shell relative rounded-2xl">
+              {attachedFiles.length > 0 && (
+                <div className="flex flex-wrap gap-2 px-3.5 pt-3">
+                  {attachedFiles.map((f) => (
+                    <span
+                      key={f.id}
+                      className="inline-flex items-center gap-2 rounded-lg border border-[#EAB04D]/35 bg-[#252832] px-2.5 py-1 text-xs text-[#F4F5F7]"
                     >
-                      <span className="truncate">{vf.original_filename}</span>
-                      <span className="font-mono text-[10px] text-zinc-400">
-                        {vf.artifact_type ?? vf.mime_type}
+                      <span className="truncate max-w-[180px]">
+                        {f.original_filename}
                       </span>
+                      <span className="font-mono text-[10px] text-[#FFD27A]">
+                        {formatBytes(f.size_bytes)}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${f.original_filename}`}
+                        onClick={() =>
+                          setAttachedFiles((prev) =>
+                            prev.filter((item) => item.id !== f.id)
+                          )
+                        }
+                        className="text-[#A8ADB7] hover:text-[#F4F5F7]"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <textarea
+                rows={2}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend();
+                  }
+                }}
+                placeholder="Ask NIRA anything... (Enter to send, Shift+Enter for newline)"
+                className="w-full min-h-[68px] resize-none bg-transparent px-4 pt-3.5 pb-2 text-sm leading-6 text-[#F4F5F7] placeholder:text-[#A8ADB7]/65 focus:outline-none"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#252832]/80 px-3 py-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        void handleUploadAttachment(file);
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={uploadingFile}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[#252832] bg-[#08090C]/70 px-2.5 py-1.5 text-xs text-[#F4F5F7] hover:border-[#EAB04D]/50 hover:bg-[#252832] disabled:opacity-50 transition-colors"
+                  >
+                    <span>{uploadingFile ? "Uploading..." : "+ File"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowVaultPicker((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                      showVaultPicker
+                        ? "border-[#EAB04D]/55 bg-[#252832] text-[#FFD27A]"
+                        : "border-[#252832] bg-[#08090C]/70 text-[#F4F5F7] hover:border-[#EAB04D]/50 hover:bg-[#252832]"
+                    }`}
+                  >
+                    <span>
+                      Vault
+                      {attachedFiles.length > 0
+                        ? ` (${attachedFiles.length})`
+                        : ""}
+                    </span>
+                  </button>
+                  {mode === "auto" && (
+                    <button
+                      type="button"
+                      disabled={!prompt.trim() || previewingRoute}
+                      onClick={() => void handlePreviewRoute()}
+                      className="rounded-xl border border-[#252832] bg-[#08090C]/70 px-2.5 py-1.5 text-xs text-[#A8ADB7] hover:border-[#EAB04D]/45 hover:text-[#F4F5F7] disabled:opacity-45 transition-colors"
+                    >
+                      {previewingRoute ? "Previewing..." : "Preview Route"}
                     </button>
-                  );
-                })}
-                {vaultFiles.length === 0 && (
-                  <p className="text-xs text-zinc-500">
-                    No files in vault yet.
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
+                  )}
+                </div>
 
-          <div className="flex flex-col gap-2">
-            <textarea
-              rows={3}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-              placeholder="Ask NIRA anything... (Enter to send, Shift+Enter for newline)"
-              className="w-full resize-none rounded-xl border border-zinc-700 bg-zinc-900/70 px-4 py-3 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-500 focus:outline-none"
-            />
+                <div className="flex items-center gap-2 ml-auto">
+                  {streaming && (
+                    <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] text-[#FFD27A]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#EAB04D] animate-pulse" />
+                      Streaming
+                    </span>
+                  )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  className="hidden"
-                  onChange={(e) => {
-                    const file = e.target.files?.[0];
-                    if (file) {
-                      void handleUploadAttachment(file);
-                    }
-                    e.target.value = "";
-                  }}
-                />
-                <button
-                  type="button"
-                  disabled={uploadingFile}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
-                >
-                  {uploadingFile ? "Uploading..." : "Upload File"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowVaultPicker((v) => !v)}
-                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800"
-                >
-                  Attach Vault File
-                </button>
-                {mode === "auto" && (
-                  <button
-                    type="button"
-                    disabled={!prompt.trim() || previewingRoute}
-                    onClick={() => void handlePreviewRoute()}
-                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
-                  >
-                    {previewingRoute ? "Previewing..." : "Preview Route"}
-                  </button>
-                )}
-              </div>
+                  <ComposerModelSelector
+                    mode={mode}
+                    selectedModelId={selectedModelId}
+                    models={manualSelectableModels}
+                    disabled={streaming}
+                    onSelectAuto={() => setMode("auto")}
+                    onSelectModel={(modelId) => {
+                      setMode("manual");
+                      setSelectedModelId(modelId);
+                    }}
+                  />
 
-              <div className="flex items-center gap-2">
-                {streaming ? (
-                  <button
-                    type="button"
-                    onClick={handleStopStream}
-                    className="rounded-lg border border-rose-700 bg-rose-950/60 px-4 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-900/60"
-                  >
-                    Stop Stream
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    disabled={
-                      !prompt.trim() ||
-                      (mode === "manual" && !selectedModelId)
-                    }
-                    className="rounded-lg bg-cyan-500 px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-cyan-400 disabled:opacity-50"
-                  >
-                    Send
-                  </button>
-                )}
+                  {streaming ? (
+                    <button
+                      type="button"
+                      onClick={handleStopStream}
+                      className="rounded-xl border border-rose-700 bg-rose-950/60 px-3.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-900/60 transition-colors"
+                    >
+                      Stop
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={
+                        !prompt.trim() ||
+                        (mode === "manual" && !selectedModelId)
+                      }
+                      className="nira-gold-cta rounded-xl px-4 py-1.5 text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      Send
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
