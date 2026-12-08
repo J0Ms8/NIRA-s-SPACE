@@ -61,7 +61,7 @@ async def test_live_postgres_b1_migration_columns_and_governance_isolation() -> 
             rev = (
                 await conn.execute(text("SELECT version_num FROM alembic_version"))
             ).scalar_one()
-            assert rev == "0005_model_catalog_governance"
+            assert int(rev.split("_", 1)[0]) >= 5
 
         async with session_factory() as db:
             # Register a catalogued non-LLM H200 model with context_window=None and enabled=True

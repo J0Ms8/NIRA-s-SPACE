@@ -523,6 +523,7 @@ async def chat_completions(
             execution_id=exec_id,
             idempotency_key=idempotency_key,
             artifact_ids=produced_artifacts,
+            use_server_context=payload.use_server_context,
         )
     except InferenceError as exc:
         raise _map_inference_error(exc) from exc
@@ -617,6 +618,7 @@ async def chat_stream(
             execution_id=exec_id,
             idempotency_key=idempotency_key,
             artifact_ids=produced_artifacts,
+            use_server_context=payload.use_server_context,
         )
     except InferenceError as exc:
         raise _map_inference_error(exc) from exc
