@@ -17,9 +17,11 @@ import type {
   ModelPublicResponse,
   ModelsHealthResponse,
   ModelUpdateRequest,
+  OperationUsageListResponse,
   OutboxFlushResponse,
   QueueLaneInfo,
   RetentionPolicy,
+  RetentionPolicyUpsertItem,
   RoutingDecision,
   SessionSummary,
   SseChunkPayload,
@@ -27,7 +29,6 @@ import type {
   SseStartEvent,
   SystemHealthResponse,
   TokenResponse,
-  UsageOperationRecord,
   UsageSummaryResponse,
   UserMeResponse,
 } from "@/types/api";
@@ -92,7 +93,6 @@ export function setStoredTokens(accessToken: string, refreshToken: string): void
   if (typeof window === "undefined") return;
   window.localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
   window.localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
-  // Clear legacy sessionStorage key if present
   window.sessionStorage.removeItem(ACCESS_TOKEN_KEY);
 }
 
@@ -287,9 +287,8 @@ export async function streamChatCompletion(
       conversation_id: json.nira.conversation_id,
       execution_id: json.nira.execution_id,
       request_id: json.nira.request_id,
-      external_operation_id: json.nira.external_operation_id,
-      routing: json.nira.routing ?? null,
-      artifacts: json.nira.artifacts,
+      artifact_ids: json.nira.artifact_ids,
+      routing: json.nira.routing,
     });
     const content = json.choices?.[0]?.message?.content ?? "";
     handlers.onChunk?.({
@@ -309,9 +308,12 @@ export async function streamChatCompletion(
         done: true,
         execution_id: json.nira.execution_id,
         request_id: json.nira.request_id,
+        message_id: json.nira.message_id,
+        artifact_ids: json.nira.artifact_ids,
+        measurement_quality: json.nira.measurement_quality,
         external_operation_id: json.nira.external_operation_id,
+        context_meta: json.nira.context_meta,
         metrics: json.nira.metrics,
-        artifacts: json.nira.artifacts,
       },
     });
     handlers.onDone?.();
@@ -481,10 +483,7 @@ export const niraApi = {
     ),
   listApiKeys: (accessToken?: string) =>
     apiRequest<ApiKeySummary[]>("/api/v1/auth/api-keys", {}, accessToken),
-  createApiKey: (
-    payload: CreateApiKeyRequest,
-    accessToken?: string
-  ) =>
+  createApiKey: (payload: CreateApiKeyRequest, accessToken?: string) =>
     apiRequest<ApiKeyCreated>(
       "/api/v1/auth/api-keys",
       {
@@ -547,10 +546,20 @@ export const niraApi = {
     }),
 
   // Conversations & Messages
-  listConversations: () =>
-    apiRequest<Conversation[]>("/api/v1/conversations"),
+  listConversations: (params?: {
+    include_archived?: boolean;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.include_archived) qs.set("include_archived", "true");
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<Conversation[]>(`/api/v1/conversations${suffix}`);
+  },
   createConversation: (payload: ConversationCreateRequest = {}) =>
-    apiRequest<Conversation>("/api/v1/conversations", {
+    apiRequest<ConversationDetail>("/api/v1/conversations", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -582,7 +591,11 @@ export const niraApi = {
   // Files & Artifacts
   uploadFile: (
     file: File,
-    options?: { conversation_id?: string | null; artifact_type?: string }
+    options?: {
+      conversation_id?: string | null;
+      artifact_type?: string;
+      summary?: string;
+    }
   ) => {
     const formData = new FormData();
     formData.append("file", file);
@@ -592,19 +605,35 @@ export const niraApi = {
     if (options?.artifact_type) {
       formData.append("artifact_type", options.artifact_type);
     }
+    if (options?.summary) {
+      formData.append("summary", options.summary);
+    }
     return apiRequest<FileRecord>("/api/v1/files", {
       method: "POST",
       body: formData,
     });
   },
-  listFiles: (params?: { include_deleted?: boolean; conversation_id?: string }) => {
+  listFiles: (params?: {
+    include_deleted?: boolean;
+    conversation_id?: string;
+    artifact_type?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.include_deleted) qs.set("include_deleted", "true");
     if (params?.conversation_id) qs.set("conversation_id", params.conversation_id);
+    if (params?.artifact_type) qs.set("artifact_type", params.artifact_type);
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return apiRequest<FileRecord[]>(`/api/v1/files${suffix}`);
   },
-  downloadFileBlob: async (fileId: string): Promise<{ blob: Blob; filename: string | null }> => {
+  getFile: (fileId: string) =>
+    apiRequest<FileRecord>(`/api/v1/files/${encodeURIComponent(fileId)}`),
+  downloadFileBlob: async (
+    fileId: string
+  ): Promise<{ blob: Blob; filename: string | null }> => {
     const res = await fetchWithAuthRetry(
       `/api/v1/files/${encodeURIComponent(fileId)}/download`,
       { method: "GET" }
@@ -616,7 +645,9 @@ export const niraApi = {
     const disposition = res.headers.get("content-disposition");
     let filename: string | null = null;
     if (disposition) {
-      const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(disposition);
+      const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(
+        disposition
+      );
       if (match?.[1]) {
         filename = decodeURIComponent(match[1]);
       }
@@ -646,14 +677,43 @@ export const niraApi = {
     }),
 
   // Technical Usage
-  getUsageSummary: () =>
-    apiRequest<UsageSummaryResponse>("/api/v1/usage/summary"),
-  getUsageOperations: () =>
-    apiRequest<UsageOperationRecord[]>("/api/v1/usage/operations"),
+  getUsageSummary: (params?: {
+    from_date?: string;
+    to_date?: string;
+    model_id?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.from_date) qs.set("from_date", params.from_date);
+    if (params?.to_date) qs.set("to_date", params.to_date);
+    if (params?.model_id) qs.set("model_id", params.model_id);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<UsageSummaryResponse>(`/api/v1/usage/summary${suffix}`);
+  },
+  getUsageOperations: (params?: {
+    limit?: number;
+    offset?: number;
+    conversation_id?: string;
+    status?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    if (params?.conversation_id) qs.set("conversation_id", params.conversation_id);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<OperationUsageListResponse>(
+      `/api/v1/usage/operations${suffix}`
+    );
+  },
 
   // Admin Governance & Operations
-  listAdminUsers: () =>
-    apiRequest<AdminUserSummary[]>("/api/v1/admin/users"),
+  listAdminUsers: (params?: { limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<AdminUserSummary[]>(`/api/v1/admin/users${suffix}`);
+  },
   updateAdminUser: (userId: string, payload: AdminUserUpdateRequest) =>
     apiRequest<AdminUserSummary>(
       `/api/v1/admin/users/${encodeURIComponent(userId)}`,
@@ -662,17 +722,28 @@ export const niraApi = {
         body: JSON.stringify(payload),
       }
     ),
-  listAdminOperations: () =>
-    apiRequest<AdminOperationsResponse | UsageOperationRecord[]>(
-      "/api/v1/admin/operations"
-    ),
-  flushOutbox: () =>
-    apiRequest<OutboxFlushResponse>("/api/v1/admin/operations/outbox/flush", {
-      method: "POST",
-    }),
+  listAdminOperations: (params?: { limit?: number; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<AdminOperationsResponse>(
+      `/api/v1/admin/operations${suffix}`
+    );
+  },
+  flushOutbox: (params?: { limit?: number; ignore_backoff?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.ignore_backoff) qs.set("ignore_backoff", "true");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<OutboxFlushResponse>(
+      `/api/v1/admin/operations/outbox/flush${suffix}`,
+      { method: "POST" }
+    );
+  },
   getRetentionPolicies: () =>
     apiRequest<RetentionPolicy[]>("/api/v1/admin/retention-policies"),
-  updateRetentionPolicies: (policies: RetentionPolicy[]) =>
+  updateRetentionPolicies: (policies: RetentionPolicyUpsertItem[]) =>
     apiRequest<RetentionPolicy[]>("/api/v1/admin/retention-policies", {
       method: "PUT",
       body: JSON.stringify(policies),

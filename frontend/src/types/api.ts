@@ -69,10 +69,10 @@ export interface UserMeResponse {
   id: string;
   email: string;
   role: string;
-  is_active: boolean;
   external_user_id?: string | null;
-  scopes?: string[];
-  auth_type?: string;
+  scopes: string[];
+  is_active: boolean;
+  auth_type: string;
   created_at: string;
 }
 
@@ -83,7 +83,6 @@ export interface SessionSummary {
   expires_at: string;
   revoked_at: string | null;
   created_at: string;
-  is_current?: boolean;
 }
 
 export interface CreateApiKeyRequest {
@@ -203,7 +202,6 @@ export interface ModelUpdateRequest {
   download_status?: DownloadStatus;
   validation_status?: ValidationStatus;
   availability_status?: AvailabilityStatus;
-  usage_mode?: UsageMode;
   inference_config?: Record<string, unknown>;
 }
 
@@ -297,64 +295,74 @@ export interface RoutingDecision {
 
 export interface Conversation {
   id: string;
-  title: string | null;
-  default_mode: "auto" | "manual" | string;
+  user_id: string;
+  title: string;
+  default_mode: string;
   default_model_id: string | null;
-  status?: string;
-  message_count?: number;
+  status: string;
+  archived: boolean;
+  archived_at: string | null;
+  message_count: number;
   created_at: string;
   updated_at: string;
-  last_message_at?: string | null;
+  last_message_at: string | null;
 }
 
 export interface ConversationDetail extends Conversation {
-  summary_text?: string | null;
-  structured_memory?: Record<string, unknown> | Array<Record<string, unknown>> | null;
+  summary_text: string | null;
+  summary_updated_at: string | null;
+  structured_memory: Record<string, unknown>;
 }
 
 export interface ConversationCreateRequest {
   title?: string;
-  default_mode?: "auto" | "manual";
+  default_mode?: string;
   default_model_id?: string | null;
 }
 
 export interface ConversationUpdateRequest {
   title?: string;
-  default_mode?: "auto" | "manual";
+  default_mode?: string;
   default_model_id?: string | null;
+  archived?: boolean;
+  status?: "active" | "archived";
 }
 
 export interface FileRecord {
   id: string;
+  user_id: string;
+  conversation_id: string | null;
   original_filename: string;
   mime_type: string;
   size_bytes: number;
-  sha256?: string;
-  kind?: string;
-  modality?: string | null;
-  artifact_type?: string | null;
-  retention_policy?: string | null;
-  processing_status?: string | null;
-  conversation_id?: string | null;
-  extracted_text?: string | null;
-  transcript_text?: string | null;
-  summary_text?: string | null;
-  expires_at?: string | null;
-  deleted_at?: string | null;
+  sha256: string;
+  storage_backend: string;
+  kind: string;
+  modality: string;
+  artifact_type: string;
+  retention_policy: string;
+  retention_source: string;
+  source_execution_id: string | null;
+  source_model_id: string | null;
+  metadata: Record<string, unknown>;
+  expires_at: string | null;
+  deleted_at: string | null;
   created_at: string;
 }
 
 export interface MessageArtifactBadge {
-  file_id?: string;
-  id?: string;
-  original_filename?: string;
-  filename?: string;
-  mime_type?: string;
-  modality?: string;
-  artifact_type?: string;
-  role_in_message?: string;
-  processing_status?: string;
-  size_bytes?: number;
+  id: string;
+  file_id: string;
+  original_filename: string;
+  filename: string;
+  mime_type: string;
+  modality: string;
+  artifact_type: string;
+  role: string;
+  role_in_message: string;
+  size_bytes: number | null;
+  source_model_id: string | null;
+  summary: string | null;
 }
 
 export interface TokenUsage {
@@ -362,7 +370,6 @@ export interface TokenUsage {
   completion_tokens: number | null;
   total_tokens: number | null;
   cached_tokens?: number | null;
-  cached_input_tokens?: number | null;
   reasoning_tokens?: number | null;
   source: MetricProvenance;
 }
@@ -371,6 +378,9 @@ export interface InferenceMetrics {
   total_latency_ms: MetricValue<number>;
   ttft_ms: MetricValue<number>;
   usage: TokenUsage;
+  cached_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  measurement_quality?: MetricProvenance;
 }
 
 export interface ChatMessageRecord {
@@ -378,18 +388,15 @@ export interface ChatMessageRecord {
   conversation_id: string;
   role: "system" | "user" | "assistant" | "tool";
   content: string;
-  model_used_id?: string | null;
-  runtime?: string | null;
-  selection_mode?: "auto" | "explicit" | string | null;
-  routing_decision?: RoutingDecision | null;
-  token_usage?: TokenUsage | null;
-  metrics?: InferenceMetrics | null;
-  latency_ms?: number | null;
-  execution_id?: string | null;
-  request_id?: string | null;
-  external_operation_id?: string | null;
-  artifacts?: MessageArtifactBadge[];
-  attachments?: MessageArtifactBadge[];
+  model_used_id: string | null;
+  routing_decision: RoutingDecision | null;
+  token_usage: TokenUsage | null;
+  latency_ms: number | null;
+  execution_id: string | null;
+  artifact_ids: string[];
+  artifacts: MessageArtifactBadge[];
+  attachments: Array<Record<string, unknown>>;
+  context_meta: Record<string, unknown> | null;
   created_at: string;
 }
 
@@ -415,12 +422,11 @@ export interface NiraStreamStartMetadata {
   runtime: string;
   runtime_model_id: string;
   selection_mode: "auto" | "explicit";
-  conversation_id?: string | null;
-  execution_id?: string | null;
-  request_id?: string | null;
-  external_operation_id?: string | null;
+  conversation_id: string | null;
+  execution_id: string | null;
+  request_id: string | null;
+  artifact_ids: string[];
   routing?: RoutingDecision | null;
-  artifacts?: MessageArtifactBadge[];
 }
 
 export interface SseStartEvent {
@@ -446,9 +452,12 @@ export interface SseChunkPayload {
     done: boolean;
     execution_id?: string | null;
     request_id?: string | null;
+    message_id?: string | null;
+    artifact_ids?: string[];
+    measurement_quality?: MetricProvenance;
     external_operation_id?: string | null;
+    context_meta?: Record<string, unknown> | null;
     metrics?: InferenceMetrics;
-    artifacts?: MessageArtifactBadge[];
   };
 }
 
@@ -484,13 +493,16 @@ export interface ChatCompletionResponse {
     runtime: string;
     runtime_model_id: string;
     selection_mode: "auto" | "explicit";
-    conversation_id?: string | null;
-    execution_id?: string | null;
-    request_id?: string | null;
-    external_operation_id?: string | null;
+    conversation_id: string | null;
+    execution_id: string | null;
+    request_id: string | null;
+    message_id: string | null;
+    artifact_ids: string[];
+    measurement_quality: MetricProvenance;
+    external_operation_id: string | null;
+    context_meta: Record<string, unknown> | null;
     metrics: InferenceMetrics;
-    routing?: RoutingDecision | null;
-    artifacts?: MessageArtifactBadge[];
+    routing: RoutingDecision | null;
   };
 }
 
@@ -498,71 +510,69 @@ export interface ChatCompletionResponse {
 // Technical Usage Contracts (No prices / balances / credits)
 // ---------------------------------------------------------------------------
 
-export type MediaUsageValue = Record<string, number | string | boolean | null>;
-
-export interface UsageSummaryResponse {
-  operations?: number;
-  total_operations?: number;
-  tokens?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    total_tokens?: number;
-    cached_tokens?: number;
-    reasoning_tokens?: number;
-  };
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  total_tokens?: number;
-  cached_tokens?: number;
-  reasoning_tokens?: number;
-  media_usage?: MediaUsageValue | null;
-  measurement_quality?: Record<string, number> | string | null;
-  by_model?: Array<{
-    model_id: string;
-    operations: number;
-    total_tokens?: number;
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    cached_tokens?: number;
-    reasoning_tokens?: number;
-  }>;
-  by_operation_type?: Array<{
-    operation_type: string;
-    operations: number;
-  }>;
-  period_start?: string | null;
-  period_end?: string | null;
+export interface UsageModelBucket {
+  operations: number;
+  completed_operations: number;
+  failed_operations: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
 }
 
-export interface UsageOperationRecord {
-  id?: string;
-  execution_id?: string | null;
-  request_id?: string | null;
-  external_operation_id?: string | null;
-  conversation_id?: string | null;
-  user_id?: string | null;
-  user_email?: string | null;
-  operation_type: string;
+export interface UsageSummaryResponse {
+  user_id: string;
+  external_user_id: string | null;
+  total_operations: number;
+  completed_operations: number;
+  failed_operations: number;
+  cancelled_operations: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  media_totals: Record<string, number>;
+  by_model: Record<string, UsageModelBucket>;
+  by_measurement_quality: Record<string, number>;
+}
+
+export interface OperationUsageItem {
+  id: string;
+  execution_id: string;
+  idempotency_key: string | null;
+  user_id: string;
+  external_user_id: string | null;
+  conversation_id: string | null;
+  message_id: string | null;
+  request_id: string;
   model_id: string | null;
-  engine_id?: string | null;
-  runtime?: string | null;
+  engine_id: string | null;
+  operation_type: string;
   status: string;
-  measurement_quality?: MetricProvenance | string | null;
-  prompt_tokens?: number | null;
-  completion_tokens?: number | null;
-  total_tokens?: number | null;
-  cached_tokens?: number | null;
-  reasoning_tokens?: number | null;
-  tokens?: {
+  measurement_quality: MetricProvenance | string;
+  token_usage: {
     prompt_tokens?: number | null;
     completion_tokens?: number | null;
     total_tokens?: number | null;
     cached_tokens?: number | null;
     reasoning_tokens?: number | null;
-  } | null;
-  media_usage?: MediaUsageValue | null;
-  outbox_status?: string | null;
+    source?: MetricProvenance | string | null;
+  };
+  media_usage: Record<string, number | string | boolean | null>;
+  artifact_ids: string[];
+  latency_ms: number | null;
+  external_operation_id: string | null;
+  error_type: string | null;
   created_at: string;
+}
+
+export interface OperationUsageListResponse {
+  items: OperationUsageItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -574,45 +584,86 @@ export interface AdminUserSummary {
   email: string;
   role: string;
   is_active: boolean;
-  external_user_id?: string | null;
+  external_user_id: string | null;
   created_at: string;
-  updated_at?: string;
+  updated_at: string;
 }
 
 export interface AdminUserUpdateRequest {
   is_active?: boolean;
-  role?: string;
+  role?: "user" | "admin";
   external_user_id?: string | null;
 }
 
-export interface OutboxStatusSummary {
-  pending?: number;
-  delivered?: number;
-  failed?: number;
-  total?: number;
-  last_flushed_at?: string | null;
+export interface OutboxItemResponse {
+  id: string;
+  execution_id: string;
+  event_type: string;
+  status: string;
+  attempts: number;
+  last_error: string | null;
+  external_operation_id: string | null;
+  next_retry_at: string | null;
+  delivered_at: string | null;
+  created_at: string;
+}
+
+export interface OutboxCounts {
+  pending: number;
+  delivered: number;
+  failed: number;
+  dead_letter: number;
+  total: number;
+  [key: string]: number;
 }
 
 export interface AdminOperationsResponse {
-  operations?: UsageOperationRecord[];
-  items?: UsageOperationRecord[];
-  outbox?: OutboxStatusSummary | null;
-  outbox_status?: OutboxStatusSummary | null;
+  operations: OperationUsageItem[];
+  outbox_items: OutboxItemResponse[];
+  outbox_counts: OutboxCounts;
+  gateway_health: Record<string, unknown>;
 }
 
 export interface OutboxFlushResponse {
-  flushed?: number;
-  delivered?: number;
-  failed?: number;
-  remaining?: number;
-  detail?: string;
+  processed: number;
+  delivered: number;
+  failed: number;
+  dead_letter: number;
+  gateway_health: Record<string, unknown>;
 }
 
+export type RetentionScopeType =
+  | "global"
+  | "file_type"
+  | "artifact_type"
+  | "plan"
+  | "user";
+
 export interface RetentionPolicy {
+  id: string;
+  scope_type: RetentionScopeType | string;
+  scope_value: string;
+  policy_name: string;
+  ttl_days: number | null;
+  soft_delete_grace_days: number;
+  auto_purge: boolean;
+  is_active: boolean;
+  description: string | null;
   artifact_type: string;
   retention_days: number | null;
-  soft_delete_grace_days?: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RetentionPolicyUpsertItem {
+  scope_type?: RetentionScopeType | string | null;
+  scope_value?: string | null;
+  policy_name?: string | null;
+  ttl_days?: number | null;
+  soft_delete_grace_days?: number;
   auto_purge?: boolean;
+  is_active?: boolean;
   description?: string | null;
-  updated_at?: string | null;
+  artifact_type?: string | null;
+  retention_days?: number | null;
 }

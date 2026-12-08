@@ -278,7 +278,7 @@ function FilesVaultContent() {
                         {f.artifact_type ?? f.kind ?? "upload"}
                       </span>
                       <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-                        {f.retention_policy ?? "default"}
+                        {f.retention_policy} ({f.retention_source})
                       </span>
                     </div>
                   </td>
@@ -295,7 +295,7 @@ function FilesVaultContent() {
                       </span>
                     ) : (
                       <span className="rounded border border-emerald-800/60 bg-emerald-950/60 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
-                        {f.processing_status ?? "active"}
+                        active
                       </span>
                     )}
                   </td>

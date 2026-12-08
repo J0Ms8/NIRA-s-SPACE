@@ -9,14 +9,24 @@ import type { ApiKeyCreated, ApiKeySummary, SessionSummary } from "@/types/api";
 const STANDARD_SCOPES = [
   "chat:invoke",
   "models:read",
-  "router:invoke",
+  "conversations:read",
+  "conversations:write",
   "files:read",
   "files:write",
   "usage:read",
+  "account:read",
+  "account:write",
   "auth:keys",
 ];
 
-const ADMIN_EXTRA_SCOPES = ["system:read", "models:write", "admin"];
+const ADMIN_EXTRA_SCOPES = [
+  "users:read",
+  "users:write",
+  "usage:write",
+  "system:read",
+  "models:write",
+  "admin",
+];
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -289,11 +299,6 @@ function AccountContent() {
                 <tr key={s.id}>
                   <td className="px-4 py-3 font-mono text-xs text-zinc-200">
                     {s.ip_address ?? "—"}
-                    {s.is_current && (
-                      <span className="ml-2 rounded border border-cyan-800/60 bg-cyan-950/60 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                        current
-                      </span>
-                    )}
                   </td>
                   <td
                     className="px-4 py-3 max-w-xs truncate text-xs text-zinc-400"

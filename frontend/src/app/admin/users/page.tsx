@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { RequireAdmin, useAuth } from "@/context/AuthContext";
 import { ApiError, niraApi } from "@/lib/api";
-import type { AdminUserSummary } from "@/types/api";
+import type { AdminUserSummary, AdminUserUpdateRequest } from "@/types/api";
 
 function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
@@ -45,7 +45,7 @@ function AdminUsersContent() {
 
   async function handlePatchUser(
     userId: string,
-    payload: { is_active?: boolean; role?: string; external_user_id?: string | null },
+    payload: AdminUserUpdateRequest,
     successLabel: string
   ) {
     setBusyUserId(userId);
@@ -137,7 +137,7 @@ function AdminUsersContent() {
                       onChange={(e) =>
                         void handlePatchUser(
                           u.id,
-                          { role: e.target.value },
+                          { role: e.target.value as "user" | "admin" },
                           `Updated role for ${u.email} to ${e.target.value}.`
                         )
                       }

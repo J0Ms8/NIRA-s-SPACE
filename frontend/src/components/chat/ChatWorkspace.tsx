@@ -11,6 +11,7 @@ import type {
   FileRecord,
   InferenceMetrics,
   MessageArtifactBadge,
+  MetricProvenance,
   ModelPublicResponse,
   RoutingDecision,
   TokenUsage,
@@ -27,10 +28,14 @@ interface LocalTurn {
   routing?: RoutingDecision | null;
   metrics?: InferenceMetrics | null;
   tokenUsage?: TokenUsage | null;
+  latencyMs?: number | null;
+  measurementQuality?: MetricProvenance | string | null;
   executionId?: string | null;
   requestId?: string | null;
   externalOperationId?: string | null;
+  contextMeta?: Record<string, unknown> | null;
   artifacts?: MessageArtifactBadge[];
+  artifactIds?: string[];
   isStreaming?: boolean;
   errorText?: string | null;
 }
@@ -42,15 +47,21 @@ function recordToTurn(msg: ChatMessageRecord): LocalTurn {
     content: msg.content,
     createdAt: msg.created_at,
     modelId: msg.model_used_id,
-    runtime: msg.runtime,
-    selectionMode: msg.selection_mode,
+    runtime: msg.routing_decision?.runtime ?? null,
+    selectionMode:
+      msg.routing_decision?.routing_mode ??
+      (msg.routing_decision ? "auto" : null),
     routing: msg.routing_decision ?? null,
-    metrics: msg.metrics ?? null,
+    metrics: null,
     tokenUsage: msg.token_usage ?? null,
+    latencyMs: msg.latency_ms ?? null,
+    measurementQuality: msg.token_usage?.source ?? null,
     executionId: msg.execution_id ?? null,
-    requestId: msg.request_id ?? null,
-    externalOperationId: msg.external_operation_id ?? null,
-    artifacts: msg.artifacts ?? msg.attachments ?? [],
+    requestId: msg.routing_decision?.request_id ?? null,
+    externalOperationId: null,
+    contextMeta: msg.context_meta ?? null,
+    artifacts: msg.artifacts ?? [],
+    artifactIds: msg.artifact_ids ?? [],
   };
 }
 
@@ -102,6 +113,14 @@ export function ChatWorkspace() {
     [models]
   );
 
+  const vaultFileMap = useMemo(() => {
+    const map = new Map<string, FileRecord>();
+    for (const f of vaultFiles) {
+      map.set(f.id, f);
+    }
+    return map;
+  }, [vaultFiles]);
+
   useEffect(() => {
     if (
       mode === "manual" &&
@@ -128,10 +147,11 @@ export function ChatWorkspace() {
       ]);
       setActiveConvDetail(detail);
       setTurns(msgs.map(recordToTurn));
-      if (detail.default_mode === "manual" && detail.default_model_id) {
+      const normalizedMode = (detail.default_mode || "auto").toLowerCase();
+      if (normalizedMode === "manual" && detail.default_model_id) {
         setMode("manual");
         setSelectedModelId(detail.default_model_id);
-      } else if (detail.default_mode === "auto") {
+      } else {
         setMode("auto");
       }
     } catch (err) {
@@ -200,7 +220,7 @@ export function ChatWorkspace() {
     }
     try {
       const created = await niraApi.createConversation({
-        default_mode: mode,
+        default_mode: mode.toUpperCase(),
         default_model_id: mode === "manual" ? selectedModelId || null : null,
       });
       setConversations((prev) => [created, ...prev]);
@@ -337,7 +357,7 @@ export function ChatWorkspace() {
       try {
         const created = await niraApi.createConversation({
           title: trimmed.slice(0, 60),
-          default_mode: mode,
+          default_mode: mode.toUpperCase(),
           default_model_id: mode === "manual" ? selectedModelId : null,
         });
         convId = created.id;
@@ -353,12 +373,18 @@ export function ChatWorkspace() {
 
     const artifactIds = attachedFiles.map((f) => f.id);
     const userArtifacts: MessageArtifactBadge[] = attachedFiles.map((f) => ({
+      id: f.id,
       file_id: f.id,
       original_filename: f.original_filename,
+      filename: f.original_filename,
       mime_type: f.mime_type,
-      modality: f.modality ?? undefined,
-      artifact_type: f.artifact_type ?? undefined,
+      modality: f.modality,
+      artifact_type: f.artifact_type,
+      role: "input_attachment",
+      role_in_message: "input_attachment",
       size_bytes: f.size_bytes,
+      source_model_id: f.source_model_id,
+      summary: null,
     }));
 
     const userTurn: LocalTurn = {
@@ -367,6 +393,7 @@ export function ChatWorkspace() {
       content: trimmed,
       createdAt: new Date().toISOString(),
       artifacts: userArtifacts,
+      artifactIds,
     };
 
     const assistantTurnId = `assistant-${Date.now() + 1}`;
@@ -424,9 +451,7 @@ export function ChatWorkspace() {
                       routing: startMeta.routing ?? null,
                       executionId: startMeta.execution_id ?? null,
                       requestId: startMeta.request_id ?? null,
-                      externalOperationId:
-                        startMeta.external_operation_id ?? null,
-                      artifacts: startMeta.artifacts ?? t.artifacts,
+                      artifactIds: startMeta.artifact_ids ?? [],
                     }
                   : t
               )
@@ -441,11 +466,16 @@ export function ChatWorkspace() {
                   ...t,
                   content: delta ? `${t.content}${delta}` : t.content,
                   metrics: chunk.nira?.metrics ?? t.metrics,
+                  measurementQuality:
+                    chunk.nira?.measurement_quality ??
+                    chunk.nira?.metrics?.measurement_quality ??
+                    t.measurementQuality,
                   executionId: chunk.nira?.execution_id ?? t.executionId,
                   requestId: chunk.nira?.request_id ?? t.requestId,
                   externalOperationId:
                     chunk.nira?.external_operation_id ?? t.externalOperationId,
-                  artifacts: chunk.nira?.artifacts ?? t.artifacts,
+                  contextMeta: chunk.nira?.context_meta ?? t.contextMeta,
+                  artifactIds: chunk.nira?.artifact_ids ?? t.artifactIds,
                 };
               })
             );
@@ -692,8 +722,9 @@ export function ChatWorkspace() {
             </label>
 
             {activeConvDetail &&
-              (activeConvDetail.summary_text ||
-                activeConvDetail.structured_memory) && (
+              (Boolean(activeConvDetail.summary_text) ||
+                Object.keys(activeConvDetail.structured_memory ?? {}).length >
+                  0) && (
                 <button
                   type="button"
                   onClick={() => setShowMemoryDrawer((v) => !v)}
@@ -716,7 +747,7 @@ export function ChatWorkspace() {
                 <p className="mt-1 text-zinc-200">{activeConvDetail.summary_text}</p>
               </div>
             )}
-            {activeConvDetail.structured_memory && (
+            {Object.keys(activeConvDetail.structured_memory ?? {}).length > 0 && (
               <div>
                 <p className="font-semibold uppercase text-[10px] text-zinc-400">
                   Structured Memory
@@ -758,147 +789,189 @@ export function ChatWorkspace() {
             </div>
           )}
 
-          {turns.map((turn) => (
-            <div
-              key={turn.localId}
-              className={`flex flex-col ${
-                turn.role === "user" ? "items-end" : "items-start"
-              }`}
-            >
+          {turns.map((turn) => {
+            const resolvedBadges: MessageArtifactBadge[] =
+              turn.artifacts && turn.artifacts.length > 0
+                ? turn.artifacts
+                : (turn.artifactIds ?? []).map((aid) => {
+                    const f = vaultFileMap.get(aid);
+                    return {
+                      id: aid,
+                      file_id: aid,
+                      original_filename: f?.original_filename ?? aid.slice(0, 8),
+                      filename: f?.original_filename ?? aid.slice(0, 8),
+                      mime_type: f?.mime_type ?? "application/octet-stream",
+                      modality: f?.modality ?? "artifact",
+                      artifact_type: f?.artifact_type ?? "upload",
+                      role: "input_attachment",
+                      role_in_message: "input_attachment",
+                      size_bytes: f?.size_bytes ?? null,
+                      source_model_id: f?.source_model_id ?? null,
+                      summary: null,
+                    };
+                  });
+
+            const usage = turn.metrics?.usage ?? turn.tokenUsage;
+            const cachedTok =
+              turn.metrics?.cached_tokens ?? usage?.cached_tokens ?? null;
+            const reasoningTok =
+              turn.metrics?.reasoning_tokens ?? usage?.reasoning_tokens ?? null;
+            const quality =
+              turn.measurementQuality ??
+              turn.metrics?.measurement_quality ??
+              usage?.source ??
+              null;
+
+            return (
               <div
-                className={`max-w-3xl w-full rounded-2xl border px-4 py-3.5 space-y-3 ${
-                  turn.role === "user"
-                    ? "border-cyan-800/60 bg-cyan-950/30"
-                    : "border-zinc-800 bg-zinc-900/60"
+                key={turn.localId}
+                className={`flex flex-col ${
+                  turn.role === "user" ? "items-end" : "items-start"
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
-                  <span className="font-semibold uppercase tracking-wider text-zinc-300">
-                    {turn.role}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-1.5 font-mono">
-                    {turn.selectionMode && (
-                      <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
-                        {turn.selectionMode}
-                      </span>
-                    )}
-                    {turn.modelId && (
-                      <span className="rounded border border-cyan-800/60 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                        {turn.modelId}
-                      </span>
-                    )}
-                    {turn.runtime && (
-                      <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                        {turn.runtime}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {turn.routing && <RoutingDecisionPanel decision={turn.routing} />}
-
-                {turn.artifacts && turn.artifacts.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {turn.artifacts.map((art, idx) => {
-                      const fId = art.file_id ?? art.id;
-                      const label =
-                        art.original_filename ??
-                        art.filename ??
-                        fId ??
-                        `artifact-${idx + 1}`;
-                      return (
-                        <div
-                          key={`${fId ?? label}-${idx}`}
-                          className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px]"
-                        >
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
-                            {art.modality ?? art.artifact_type ?? "artifact"}
-                          </span>
-                          <span className="text-zinc-200">{label}</span>
-                          {fId && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleDownloadArtifact(fId, label)
-                              }
-                              className="text-cyan-300 hover:text-cyan-200 underline"
-                            >
-                              Download
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-100">
-                  {turn.content ||
-                    (turn.isStreaming ? (
-                      <span className="text-zinc-500 animate-pulse">
-                        Streaming response...
-                      </span>
-                    ) : null)}
-                </div>
-
-                {turn.errorText && (
-                  <div className="rounded-lg border border-rose-800/60 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
-                    {turn.errorText}
-                  </div>
-                )}
-
-                {turn.role === "assistant" &&
-                  (turn.metrics ||
-                    turn.tokenUsage ||
-                    turn.executionId ||
-                    turn.requestId ||
-                    turn.externalOperationId) && (
-                    <div className="border-t border-zinc-800/80 pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-zinc-400">
-                      {(() => {
-                        const u = turn.metrics?.usage ?? turn.tokenUsage;
-                        if (!u) return null;
-                        return (
-                          <span>
-                            tokens: P {u.prompt_tokens ?? "—"} / C{" "}
-                            {u.completion_tokens ?? "—"} / T{" "}
-                            {u.total_tokens ?? "—"}
-                            {(u.cached_tokens ?? u.cached_input_tokens) !==
-                              undefined &&
-                              (u.cached_tokens ?? u.cached_input_tokens) !==
-                                null &&
-                              ` / cached ${
-                                u.cached_tokens ?? u.cached_input_tokens
-                              }`}
-                            {u.reasoning_tokens !== undefined &&
-                              u.reasoning_tokens !== null &&
-                              ` / rsn ${u.reasoning_tokens}`}
-                            {` (${u.source})`}
-                          </span>
-                        );
-                      })()}
-                      {turn.metrics?.ttft_ms?.value !== null &&
-                        turn.metrics?.ttft_ms?.value !== undefined && (
-                          <span>
-                            ttft: {turn.metrics.ttft_ms.value.toFixed(0)} ms
-                          </span>
-                        )}
-                      {turn.metrics?.total_latency_ms?.value !== null &&
-                        turn.metrics?.total_latency_ms?.value !== undefined && (
-                          <span>
-                            latency:{" "}
-                            {turn.metrics.total_latency_ms.value.toFixed(0)} ms
-                          </span>
-                        )}
-                      {turn.executionId && <span>exec: {turn.executionId}</span>}
-                      {turn.requestId && <span>req: {turn.requestId}</span>}
-                      {turn.externalOperationId && (
-                        <span>ext_op: {turn.externalOperationId}</span>
+                <div
+                  className={`max-w-3xl w-full rounded-2xl border px-4 py-3.5 space-y-3 ${
+                    turn.role === "user"
+                      ? "border-cyan-800/60 bg-cyan-950/30"
+                      : "border-zinc-800 bg-zinc-900/60"
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span className="font-semibold uppercase tracking-wider text-zinc-300">
+                      {turn.role}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono">
+                      {turn.selectionMode && (
+                        <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] uppercase text-zinc-300">
+                          {turn.selectionMode}
+                        </span>
+                      )}
+                      {turn.modelId && (
+                        <span className="rounded border border-cyan-800/60 bg-cyan-950/50 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                          {turn.modelId}
+                        </span>
+                      )}
+                      {turn.runtime && (
+                        <span className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          {turn.runtime}
+                        </span>
                       )}
                     </div>
+                  </div>
+
+                  {turn.routing && (
+                    <RoutingDecisionPanel decision={turn.routing} />
                   )}
+
+                  {resolvedBadges.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {resolvedBadges.map((art, idx) => {
+                        const fId = art.file_id || art.id;
+                        const label =
+                          art.original_filename ||
+                          art.filename ||
+                          `artifact-${idx + 1}`;
+                        return (
+                          <div
+                            key={`${fId}-${idx}`}
+                            className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px]"
+                          >
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300">
+                              {art.modality || art.artifact_type}
+                            </span>
+                            <span className="text-zinc-200">{label}</span>
+                            {fId && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleDownloadArtifact(fId, label)
+                                }
+                                className="text-cyan-300 hover:text-cyan-200 underline"
+                              >
+                                Download
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="whitespace-pre-wrap text-sm leading-relaxed text-zinc-100">
+                    {turn.content ||
+                      (turn.isStreaming ? (
+                        <span className="text-zinc-500 animate-pulse">
+                          Streaming response...
+                        </span>
+                      ) : null)}
+                  </div>
+
+                  {turn.errorText && (
+                    <div className="rounded-lg border border-rose-800/60 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">
+                      {turn.errorText}
+                    </div>
+                  )}
+
+                  {turn.role === "assistant" &&
+                    (usage ||
+                      turn.metrics ||
+                      turn.latencyMs !== null ||
+                      turn.executionId ||
+                      turn.requestId ||
+                      turn.externalOperationId) && (
+                      <div className="border-t border-zinc-800/80 pt-2 flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-zinc-400">
+                        {usage && (
+                          <span>
+                            tokens: P {usage.prompt_tokens ?? "—"} / C{" "}
+                            {usage.completion_tokens ?? "—"} / T{" "}
+                            {usage.total_tokens ?? "—"}
+                            {cachedTok !== null && cachedTok !== undefined
+                              ? ` / cached ${cachedTok}`
+                              : ""}
+                            {reasoningTok !== null && reasoningTok !== undefined
+                              ? ` / rsn ${reasoningTok}`
+                              : ""}
+                            {quality ? ` (${quality})` : ""}
+                          </span>
+                        )}
+                        {turn.metrics?.ttft_ms?.value !== null &&
+                          turn.metrics?.ttft_ms?.value !== undefined && (
+                            <span>
+                              ttft: {turn.metrics.ttft_ms.value.toFixed(0)} ms
+                            </span>
+                          )}
+                        {(turn.metrics?.total_latency_ms?.value ?? turn.latencyMs) !==
+                          null &&
+                          (turn.metrics?.total_latency_ms?.value ??
+                            turn.latencyMs) !== undefined && (
+                            <span>
+                              latency:{" "}
+                              {(
+                                turn.metrics?.total_latency_ms?.value ??
+                                turn.latencyMs ??
+                                0
+                              ).toFixed(0)}{" "}
+                              ms
+                            </span>
+                          )}
+                        {turn.contextMeta &&
+                          typeof turn.contextMeta.history_messages_included ===
+                            "number" && (
+                            <span>
+                              ctx: {turn.contextMeta.history_messages_included} msgs
+                            </span>
+                          )}
+                        {turn.executionId && <span>exec: {turn.executionId}</span>}
+                        {turn.requestId && <span>req: {turn.requestId}</span>}
+                        {turn.externalOperationId && (
+                          <span>ext_op: {turn.externalOperationId}</span>
+                        )}
+                      </div>
+                    )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
           <div ref={bottomRef} />
         </div>
 

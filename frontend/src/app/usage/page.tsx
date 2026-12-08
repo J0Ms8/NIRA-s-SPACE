@@ -4,8 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RequireAuth } from "@/context/AuthContext";
 import { ApiError, niraApi } from "@/lib/api";
 import type {
-  MediaUsageValue,
-  UsageOperationRecord,
+  OperationUsageItem,
   UsageSummaryResponse,
 } from "@/types/api";
 
@@ -21,23 +20,15 @@ function formatDate(iso: string | null | undefined): string {
   return d.toLocaleString();
 }
 
-function formatMediaUsage(media: MediaUsageValue | null | undefined): string {
+function formatMediaUsage(
+  media: Record<string, number | string | boolean | null> | null | undefined
+): string {
   if (!media) return "—";
   const entries = Object.entries(media).filter(
-    ([, v]) => v !== null && v !== undefined && v !== ""
+    ([, v]) => v !== null && v !== undefined && v !== 0 && v !== ""
   );
   if (entries.length === 0) return "—";
   return entries.map(([k, v]) => `${k}: ${String(v)}`).join(", ");
-}
-
-function resolveOpTokens(op: UsageOperationRecord) {
-  return {
-    prompt: op.prompt_tokens ?? op.tokens?.prompt_tokens ?? null,
-    completion: op.completion_tokens ?? op.tokens?.completion_tokens ?? null,
-    total: op.total_tokens ?? op.tokens?.total_tokens ?? null,
-    cached: op.cached_tokens ?? op.tokens?.cached_tokens ?? null,
-    reasoning: op.reasoning_tokens ?? op.tokens?.reasoning_tokens ?? null,
-  };
 }
 
 function qualityBadgeClass(quality: string | null | undefined): string {
@@ -53,7 +44,8 @@ function qualityBadgeClass(quality: string | null | undefined): string {
 
 function UsageContent() {
   const [summary, setSummary] = useState<UsageSummaryResponse | null>(null);
-  const [operations, setOperations] = useState<UsageOperationRecord[]>([]);
+  const [operations, setOperations] = useState<OperationUsageItem[]>([]);
+  const [totalOpsCount, setTotalOpsCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -62,7 +54,7 @@ function UsageContent() {
     setErrorMsg(null);
     const [sumRes, opsRes] = await Promise.allSettled([
       niraApi.getUsageSummary(),
-      niraApi.getUsageOperations(),
+      niraApi.getUsageOperations({ limit: 50, offset: 0 }),
     ]);
 
     const errs: string[] = [];
@@ -77,7 +69,8 @@ function UsageContent() {
     }
 
     if (opsRes.status === "fulfilled") {
-      setOperations(opsRes.value);
+      setOperations(opsRes.value.items);
+      setTotalOpsCount(opsRes.value.total);
     } else {
       errs.push(
         `Operations: ${
@@ -94,18 +87,10 @@ function UsageContent() {
     void loadUsage();
   }, [loadUsage]);
 
-  const totalOperations =
-    summary?.operations ?? summary?.total_operations ?? null;
-  const promptTokens =
-    summary?.tokens?.prompt_tokens ?? summary?.prompt_tokens ?? null;
-  const completionTokens =
-    summary?.tokens?.completion_tokens ?? summary?.completion_tokens ?? null;
-  const totalTokens =
-    summary?.tokens?.total_tokens ?? summary?.total_tokens ?? null;
-  const cachedTokens =
-    summary?.tokens?.cached_tokens ?? summary?.cached_tokens ?? null;
-  const reasoningTokens =
-    summary?.tokens?.reasoning_tokens ?? summary?.reasoning_tokens ?? null;
+  const modelEntries = summary ? Object.entries(summary.by_model) : [];
+  const qualityEntries = summary
+    ? Object.entries(summary.by_measurement_quality)
+    : [];
 
   return (
     <div className="max-w-6xl space-y-8">
@@ -141,8 +126,14 @@ function UsageContent() {
             Operations
           </p>
           <p className="mt-2 font-mono text-2xl font-semibold text-zinc-100">
-            {formatNumber(totalOperations)}
+            {formatNumber(summary?.total_operations)}
           </p>
+          {summary && (
+            <p className="mt-1 font-mono text-[11px] text-zinc-400">
+              ok {summary.completed_operations} · fail {summary.failed_operations} · cancel{" "}
+              {summary.cancelled_operations}
+            </p>
+          )}
         </div>
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
@@ -150,10 +141,11 @@ function UsageContent() {
             Total Tokens
           </p>
           <p className="mt-2 font-mono text-2xl font-semibold text-cyan-300">
-            {formatNumber(totalTokens)}
+            {formatNumber(summary?.total_tokens)}
           </p>
           <p className="mt-1 font-mono text-[11px] text-zinc-500">
-            In: {formatNumber(promptTokens)} · Out: {formatNumber(completionTokens)}
+            In: {formatNumber(summary?.prompt_tokens)} · Out:{" "}
+            {formatNumber(summary?.completion_tokens)}
           </p>
         </div>
 
@@ -162,7 +154,7 @@ function UsageContent() {
             Cached Tokens
           </p>
           <p className="mt-2 font-mono text-2xl font-semibold text-zinc-100">
-            {formatNumber(cachedTokens)}
+            {formatNumber(summary?.cached_tokens)}
           </p>
         </div>
 
@@ -171,73 +163,120 @@ function UsageContent() {
             Reasoning Tokens
           </p>
           <p className="mt-2 font-mono text-2xl font-semibold text-zinc-100">
-            {formatNumber(reasoningTokens)}
+            {formatNumber(summary?.reasoning_tokens)}
           </p>
         </div>
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
           <p className="text-xs uppercase tracking-wider text-zinc-500">
-            Media Usage
+            Media Totals
           </p>
           <p className="mt-2 font-mono text-xs text-zinc-200 break-words">
-            {formatMediaUsage(summary?.media_usage)}
+            {formatMediaUsage(summary?.media_totals)}
           </p>
         </div>
       </div>
 
       {/* Measurement Quality Breakdown */}
-      {summary?.measurement_quality && (
+      {qualityEntries.length > 0 && (
         <section className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4 flex flex-wrap items-center gap-3">
           <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
             Measurement Quality:
           </span>
-          {typeof summary.measurement_quality === "string" ? (
+          {qualityEntries.map(([k, count]) => (
             <span
+              key={k}
               className={`rounded border px-2 py-0.5 font-mono text-xs uppercase ${qualityBadgeClass(
-                summary.measurement_quality
+                k
               )}`}
             >
-              {summary.measurement_quality}
+              {k}: {count}
             </span>
-          ) : (
-            Object.entries(summary.measurement_quality).map(([k, count]) => (
-              <span
-                key={k}
-                className={`rounded border px-2 py-0.5 font-mono text-xs uppercase ${qualityBadgeClass(
-                  k
-                )}`}
-              >
-                {k}: {count}
-              </span>
-            ))
-          )}
+          ))}
+        </section>
+      )}
+
+      {/* Breakdown by Model */}
+      {modelEntries.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
+            Consumption by Model
+          </h2>
+          <div className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-900/40">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b border-zinc-800 bg-zinc-900/80 text-xs uppercase text-zinc-400">
+                <tr>
+                  <th className="px-4 py-3">Model</th>
+                  <th className="px-4 py-3">Ops (OK / Fail)</th>
+                  <th className="px-4 py-3">Prompt</th>
+                  <th className="px-4 py-3">Completion</th>
+                  <th className="px-4 py-3">Cached</th>
+                  <th className="px-4 py-3">Reasoning</th>
+                  <th className="px-4 py-3">Total Tokens</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-800/80">
+                {modelEntries.map(([mId, bucket]) => (
+                  <tr key={mId}>
+                    <td className="px-4 py-3 font-mono text-xs text-cyan-300">
+                      {mId}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-200">
+                      {bucket.operations} ({bucket.completed_operations} /{" "}
+                      {bucket.failed_operations})
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">
+                      {formatNumber(bucket.prompt_tokens)}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">
+                      {formatNumber(bucket.completion_tokens)}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">
+                      {formatNumber(bucket.cached_tokens)}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-zinc-300">
+                      {formatNumber(bucket.reasoning_tokens)}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs font-semibold text-zinc-100">
+                      {formatNumber(bucket.total_tokens)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
       {/* Operation History Table */}
       <section className="space-y-3">
-        <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
-          Operation History
-        </h2>
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-400">
+            Operation History
+          </h2>
+          <span className="font-mono text-xs text-zinc-500">
+            Showing {operations.length} of {totalOpsCount}
+          </span>
+        </div>
         <div className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-900/40">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-zinc-800 bg-zinc-900/80 text-xs uppercase text-zinc-400">
               <tr>
                 <th className="px-4 py-3">Timestamp</th>
                 <th className="px-4 py-3">Operation</th>
-                <th className="px-4 py-3">Model</th>
+                <th className="px-4 py-3">Model / Engine</th>
                 <th className="px-4 py-3">Status</th>
                 <th className="px-4 py-3">Quality</th>
                 <th className="px-4 py-3">Tokens (P / C / Cached / Rsn)</th>
-                <th className="px-4 py-3">Media Usage</th>
+                <th className="px-4 py-3">Media & Artifacts</th>
                 <th className="px-4 py-3">Correlation IDs</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/80">
-              {operations.map((op, idx) => {
-                const tok = resolveOpTokens(op);
+              {operations.map((op) => {
+                const tu = op.token_usage ?? {};
                 return (
-                  <tr key={op.execution_id ?? op.id ?? idx}>
+                  <tr key={op.id}>
                     <td className="px-4 py-3 text-xs text-zinc-400 whitespace-nowrap">
                       {formatDate(op.created_at)}
                     </td>
@@ -245,7 +284,10 @@ function UsageContent() {
                       {op.operation_type}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-zinc-200">
-                      {op.model_id ?? "—"}
+                      <div>{op.model_id ?? "—"}</div>
+                      {op.engine_id && (
+                        <div className="text-[10px] text-zinc-500">{op.engine_id}</div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs">
                       <span
@@ -259,6 +301,11 @@ function UsageContent() {
                       >
                         {op.status}
                       </span>
+                      {op.latency_ms !== null && (
+                        <div className="mt-0.5 text-[10px] text-zinc-500">
+                          {op.latency_ms.toFixed(0)} ms
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3">
                       <span
@@ -266,18 +313,25 @@ function UsageContent() {
                           op.measurement_quality
                         )}`}
                       >
-                        {op.measurement_quality ?? "unavailable"}
+                        {op.measurement_quality || "unavailable"}
                       </span>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-zinc-200 whitespace-nowrap">
-                      {formatNumber(tok.prompt)} / {formatNumber(tok.completion)} /{" "}
-                      {formatNumber(tok.cached)} / {formatNumber(tok.reasoning)}
+                      {formatNumber(tu.prompt_tokens)} /{" "}
+                      {formatNumber(tu.completion_tokens)} /{" "}
+                      {formatNumber(tu.cached_tokens)} /{" "}
+                      {formatNumber(tu.reasoning_tokens)}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-zinc-400">
-                      {formatMediaUsage(op.media_usage)}
+                      <div>{formatMediaUsage(op.media_usage)}</div>
+                      {op.artifact_ids.length > 0 && (
+                        <div className="text-[10px] text-cyan-400">
+                          artifacts: {op.artifact_ids.length}
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-[11px] text-zinc-400 space-y-0.5">
-                      <div>exec: {op.execution_id ?? "—"}</div>
+                      <div>exec: {op.execution_id}</div>
                       <div>ext: {op.external_operation_id ?? "—"}</div>
                     </td>
                   </tr>
