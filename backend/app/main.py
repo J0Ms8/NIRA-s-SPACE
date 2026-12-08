@@ -6,6 +6,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config.settings import Settings, get_settings
+from app.core.context.artifacts import ArtifactManager
+from app.core.context.conversations import ConversationService, MessageService
+from app.core.context.manager import ContextManagerService
 from app.core.inference_service import CoreInferenceService
 from app.core.metering.service import OperationMeteringService
 from app.core.registry.service import ModelRegistryService
@@ -15,6 +18,8 @@ from app.gateway.middleware.request_context import RequestContextMiddleware
 from app.gateway.routes.admin_users import router as admin_users_router
 from app.gateway.routes.auth import router as auth_router
 from app.gateway.routes.chat import router as chat_router
+from app.gateway.routes.conversations import router as conversations_router
+from app.gateway.routes.files import router as files_router
 from app.gateway.routes.models import router as models_router
 from app.gateway.routes.router import router as router_api_router
 from app.gateway.routes.system import router as system_router
@@ -68,12 +73,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         gateway=external_platform_gateway,
         outbox_dispatcher=outbox_dispatcher,
     )
+    artifact_manager = ArtifactManager(object_store=object_store)
+    conversation_service = ConversationService()
+    message_service = MessageService()
+    context_manager = ContextManagerService(
+        conversations=conversation_service,
+        messages=message_service,
+        artifacts=artifact_manager,
+    )
     core_inference = CoreInferenceService(
         registry=model_registry,
         adapter_manager=adapter_manager,
         router=nira_router,
         session_factory=session_factory,
         metering_service=metering_service,
+        context_manager=context_manager,
+        message_service=message_service,
+        artifact_manager=artifact_manager,
     )
 
     @asynccontextmanager
@@ -120,6 +136,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.external_platform_gateway = external_platform_gateway
     app.state.outbox_dispatcher = outbox_dispatcher
     app.state.metering_service = metering_service
+    app.state.artifact_manager = artifact_manager
+    app.state.conversation_service = conversation_service
+    app.state.message_service = message_service
+    app.state.context_manager = context_manager
     app.state.core_inference = core_inference
 
     app.add_middleware(RequestContextMiddleware)
@@ -137,6 +157,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(models_router)
     app.include_router(router_api_router)
     app.include_router(chat_router)
+    app.include_router(conversations_router)
+    app.include_router(files_router)
     app.include_router(usage_router)
 
     return app

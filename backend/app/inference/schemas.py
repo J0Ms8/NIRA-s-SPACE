@@ -143,6 +143,7 @@ class GenerationResponse(BaseModel):
     message_id: uuid.UUID | None = None
     external_operation_id: str | None = None
     measurement_quality: MetricProvenance = "unavailable"
+    context_meta: dict[str, Any] | None = None
 
 
 class StreamChunk(BaseModel):
@@ -160,6 +161,7 @@ class StreamChunk(BaseModel):
     message_id: uuid.UUID | None = None
     external_operation_id: str | None = None
     measurement_quality: MetricProvenance | None = None
+    context_meta: dict[str, Any] | None = None
 
 
 class ModelInfo(BaseModel):

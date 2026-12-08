@@ -162,6 +162,17 @@ class Conversation(Base):
     default_model_id: Mapped[str | None] = mapped_column(
         String(128), ForeignKey("models.id", ondelete="SET NULL"), nullable=True
     )
+    summary_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    summary_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    structured_memory: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON, default=dict, nullable=False
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -184,6 +195,9 @@ class Message(Base):
     routing_decision: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     token_usage: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    execution_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True, nullable=True)
+    artifact_ids: Mapped[list[str]] = mapped_column(PortableJSON, default=list, nullable=False)
+    context_meta: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -207,7 +221,67 @@ class FileRecord(Base):
     file_metadata: Mapped[dict[str, Any]] = mapped_column(
         "metadata", PortableJSON, default=dict, nullable=False
     )
+    artifact_type: Mapped[str] = mapped_column(String(32), default="upload", nullable=False)
+    retention_policy: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    retention_source: Mapped[str] = mapped_column(
+        String(32), default="system_default", nullable=False
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True, nullable=True
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), index=True, nullable=True
+    )
+    source_execution_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    source_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MessageArtifact(Base):
+    __tablename__ = "message_artifacts"
+    __table_args__ = (
+        UniqueConstraint(
+            "message_id",
+            "file_id",
+            "role",
+            name="uq_message_artifacts_msg_file_role",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    message_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("messages.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("files.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    role: Mapped[str] = mapped_column(String(16), default="input", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RetentionPolicy(Base):
+    __tablename__ = "retention_policies"
+    __table_args__ = (
+        UniqueConstraint(
+            "scope_type",
+            "scope_value",
+            name="uq_retention_policies_scope",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    scope_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_value: Mapped[str] = mapped_column(String(128), nullable=False)
+    policy_name: Mapped[str] = mapped_column(String(64), default="default", nullable=False)
+    ttl_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    soft_delete_grace_days: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
+    auto_purge: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
 
 
 class DocumentChunk(Base):

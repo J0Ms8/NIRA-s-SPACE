@@ -31,6 +31,7 @@ from app.storage.models import (
     AuditLog,
     Conversation,
     ExecutionMeteringOutbox,
+    FileRecord,
     OperationUsageRecord,
     Session,
     User,
@@ -691,8 +692,9 @@ def test_usage_endpoints_chat_idempotency_and_sse_correlation(tmp_path: Path) ->
         u1_headers = {"Authorization": f"Bearer {u1['access_token']}"}
         u2_headers = {"Authorization": f"Bearer {u2['access_token']}"}
 
-        # Seed a conversation for u1
+        # Seed a conversation and owned artifact for u1
         conv_id = uuid.uuid4()
+        art1 = uuid.uuid4()
 
         async def _seed_conv() -> None:
             async with client.app.state.session_factory() as db:
@@ -703,11 +705,22 @@ def test_usage_endpoints_chat_idempotency_and_sse_correlation(tmp_path: Path) ->
                         title="Usage Conv",
                     )
                 )
+                db.add(
+                    FileRecord(
+                        id=art1,
+                        user_id=uuid.UUID(u1["user_id"]),
+                        conversation_id=conv_id,
+                        original_filename="art1.png",
+                        mime_type="image/png",
+                        size_bytes=128,
+                        sha256="a" * 64,
+                        storage_backend="local",
+                        storage_key=f"users/{u1['user_id']}/conversations/{conv_id}/{art1}/art1.png",
+                    )
+                )
                 await db.commit()
 
         asyncio.run(_seed_conv())
-
-        art1 = uuid.uuid4()
         # 1. Sync chat with Idempotency-Key and artifact_ids
         r1 = client.post(
             "/api/v1/chat/completions",

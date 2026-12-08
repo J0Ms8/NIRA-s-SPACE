@@ -8,6 +8,10 @@ from typing import Any
 import anyio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.context.artifacts import ArtifactManager
+from app.core.context.conversations import MessageService
+from app.core.context.manager import ContextManagerService
+from app.core.context.schemas import ContextPackage
 from app.core.metering.schemas import (
     CorrelationContext,
     MediaAndToolUsage,
@@ -39,7 +43,7 @@ from app.inference.schemas import (
 )
 from app.observability.audit import write_audit_log
 from app.observability.logging import request_id_ctx
-from app.storage.models import Conversation, Message, ModelRecordORM
+from app.storage.models import Conversation, ModelRecordORM
 
 logger = logging.getLogger("nira.inference.core")
 
@@ -97,12 +101,48 @@ class CoreInferenceService:
         router: NiraRouterService | None = None,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
         metering_service: OperationMeteringService | None = None,
+        context_manager: ContextManagerService | None = None,
+        message_service: MessageService | None = None,
+        artifact_manager: ArtifactManager | None = None,
     ) -> None:
         self.registry = registry
         self.adapter_manager = adapter_manager
         self.router = router
         self.session_factory = session_factory
         self.metering_service = metering_service
+        self.context_manager = context_manager
+        self.message_service = message_service or MessageService()
+        self.artifact_manager = artifact_manager
+
+    async def _build_context_package(
+        self,
+        db: AsyncSession,
+        *,
+        actor: AuthActor,
+        conversation_id: uuid.UUID | None,
+        messages: list[ChatMessage],
+        artifact_ids: list[uuid.UUID] | None,
+        use_server_context: bool,
+        max_context_tokens: int = 4096,
+    ) -> ContextPackage | None:
+        if self.context_manager is not None:
+            if conversation_id is not None or artifact_ids:
+                return await self.context_manager.build_context_package(
+                    db,
+                    user_id=actor.user_id,
+                    conversation_id=conversation_id,
+                    incoming_messages=messages,
+                    explicit_artifact_ids=artifact_ids,
+                    max_context_tokens=max_context_tokens,
+                    use_server_context=use_server_context,
+                )
+            return None
+        if self.artifact_manager is not None and artifact_ids:
+            for fid in dict.fromkeys(artifact_ids):
+                await self.artifact_manager.get_owned_file(
+                    db, actor.user_id, fid, allow_deleted=False
+                )
+        return None
 
     async def _validate_conversation(
         self, db: AsyncSession, conversation_id: uuid.UUID | None, actor: AuthActor
@@ -114,41 +154,40 @@ class CoreInferenceService:
             raise ModelNotFoundError("Conversation not found for current user")
         return conv
 
-    @staticmethod
-    def _persist_chat_messages(
+    async def _persist_chat_turn(
+        self,
         db: AsyncSession,
         *,
+        user_id: uuid.UUID,
         conversation_id: uuid.UUID,
         user_content: str,
         assistant_content: str,
         model_id: str,
+        execution_id: uuid.UUID | None,
         routing_decision: RoutingDecision | None,
         token_usage: dict[str, Any] | None,
         latency_ms: float | None,
+        input_artifact_ids: list[uuid.UUID] | None = None,
+        output_artifact_ids: list[uuid.UUID] | None = None,
+        context_meta: dict[str, Any] | None = None,
     ) -> uuid.UUID:
-        assistant_message_id = uuid.uuid4()
-        db.add(
-            Message(
-                conversation_id=conversation_id,
-                role="user",
-                content=user_content,
-            )
+        routing_dict = routing_decision.model_dump(mode="json") if routing_decision else None
+        _user_msg, assistant_msg = await self.message_service.persist_turn(
+            db,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            user_content=user_content,
+            assistant_content=assistant_content,
+            model_id=model_id,
+            execution_id=execution_id,
+            routing_decision=routing_dict,
+            token_usage=token_usage,
+            latency_ms=latency_ms,
+            input_artifact_ids=input_artifact_ids,
+            output_artifact_ids=output_artifact_ids,
+            context_meta=context_meta,
         )
-        db.add(
-            Message(
-                id=assistant_message_id,
-                conversation_id=conversation_id,
-                role="assistant",
-                content=assistant_content,
-                model_used_id=model_id,
-                routing_decision=(
-                    routing_decision.model_dump(mode="json") if routing_decision else None
-                ),
-                token_usage=token_usage,
-                latency_ms=latency_ms,
-            )
-        )
-        return assistant_message_id
+        return assistant_msg.id
 
     async def prepare_execution(
         self,
@@ -386,16 +425,30 @@ class CoreInferenceService:
         idempotency_key: str | None = None,
         artifact_ids: list[uuid.UUID] | None = None,
         external_operation_id: str | None = None,
+        use_server_context: bool = True,
     ) -> tuple[ModelRecordORM, GenerationResponse, RoutingDecision | None]:
         exec_id = execution_id or uuid.uuid4()
         req_id = request_id_ctx.get() or f"internal-{exec_id.hex[:12]}"
-        produced_artifacts = list(artifact_ids) if artifact_ids else []
+        explicit_artifacts = list(dict.fromkeys(artifact_ids or []))
+
+        context_package = await self._build_context_package(
+            db,
+            actor=actor,
+            conversation_id=conversation_id,
+            messages=messages,
+            artifact_ids=explicit_artifacts,
+            use_server_context=use_server_context,
+        )
+        effective_messages = (
+            context_package.assembled_messages if context_package is not None else messages
+        )
+        context_meta = context_package.context_meta if context_package is not None else None
 
         model_row, gen_req, routing_decision = await self.prepare_execution(
             db,
             actor=actor,
             requested_model=requested_model,
-            messages=messages,
+            messages=effective_messages,
             stream=False,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -409,7 +462,7 @@ class CoreInferenceService:
         model_row = await self._reverify_pre_execution(
             db,
             model_id=model_row.id,
-            messages=messages,
+            messages=effective_messages,
             stream=False,
             tools=tools,
             response_format=response_format,
@@ -419,7 +472,7 @@ class CoreInferenceService:
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
         engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
         _, inferred_mods = infer_requirements(
-            messages=messages,
+            messages=effective_messages,
             stream=False,
             tools=tools,
             response_format=response_format,
@@ -440,7 +493,7 @@ class CoreInferenceService:
                 execution_id=exec_id,
                 request_id=req_id,
                 idempotency_key=idempotency_key,
-                artifact_ids=produced_artifacts,
+                artifact_ids=explicit_artifacts,
                 external_operation_id=external_operation_id,
                 operation_type=op_type,
                 engine_id=engine_id,
@@ -451,15 +504,20 @@ class CoreInferenceService:
 
         assistant_message_id: uuid.UUID | None = None
         if conversation_id is not None:
-            assistant_message_id = self._persist_chat_messages(
+            assistant_message_id = await self._persist_chat_turn(
                 db,
+                user_id=actor.user_id,
                 conversation_id=conversation_id,
                 user_content=_flatten_message_text(messages),
                 assistant_content=result.content,
                 model_id=model_row.id,
+                execution_id=exec_id,
                 routing_decision=routing_decision,
                 token_usage=result.metrics.usage.model_dump(),
                 latency_ms=result.metrics.total_latency_ms.value,
+                input_artifact_ids=explicit_artifacts,
+                output_artifact_ids=[],
+                context_meta=context_meta,
             )
 
         await self._record_execution_audit(
@@ -488,7 +546,7 @@ class CoreInferenceService:
                 execution_id=exec_id,
                 model_id=model_row.id,
                 engine_id=engine_id,
-                artifact_ids=produced_artifacts,
+                artifact_ids=explicit_artifacts,
                 external_operation_id=external_operation_id,
                 api_key_id=actor.api_key_id,
                 idempotency_key=idempotency_key,
@@ -527,6 +585,7 @@ class CoreInferenceService:
         result.message_id = assistant_message_id
         result.external_operation_id = resolved_ext_op_id
         result.measurement_quality = result.metrics.measurement_quality
+        result.context_meta = context_meta
         return model_row, result, routing_decision
 
     async def _finalize_stream_persistence(
@@ -552,6 +611,7 @@ class CoreInferenceService:
         external_operation_id: str | None,
         operation_type: str,
         engine_id: str,
+        context_meta: dict[str, Any] | None = None,
     ) -> tuple[uuid.UUID | None, str | None]:
         usage_dict = metrics.usage.model_dump() if metrics else None
         latency_ms = metrics.total_latency_ms.value if metrics else None
@@ -571,15 +631,20 @@ class CoreInferenceService:
             nonlocal persisted_message_id, resolved_ext_op_id
             # Never persist incomplete responses from failed/cancelled streams as messages.
             if stream_status == "success" and stream_completed and conversation_id is not None:
-                persisted_message_id = self._persist_chat_messages(
+                persisted_message_id = await self._persist_chat_turn(
                     target_db,
+                    user_id=actor.user_id,
                     conversation_id=conversation_id,
                     user_content=user_content,
                     assistant_content=assistant_content,
                     model_id=model_row.id,
+                    execution_id=execution_id,
                     routing_decision=routing_decision,
                     token_usage=usage_dict,
                     latency_ms=latency_ms,
+                    input_artifact_ids=artifact_ids,
+                    output_artifact_ids=[],
+                    context_meta=context_meta,
                 )
             await self._record_execution_audit(
                 target_db,
@@ -721,15 +786,29 @@ class CoreInferenceService:
         idempotency_key: str | None = None,
         artifact_ids: list[uuid.UUID] | None = None,
         external_operation_id: str | None = None,
+        use_server_context: bool = True,
     ) -> tuple[ModelRecordORM, AsyncIterator[StreamChunk], RoutingDecision | None]:
         exec_id = execution_id or uuid.uuid4()
-        produced_artifacts = list(artifact_ids) if artifact_ids else []
+        explicit_artifacts = list(dict.fromkeys(artifact_ids or []))
+
+        context_package = await self._build_context_package(
+            db,
+            actor=actor,
+            conversation_id=conversation_id,
+            messages=messages,
+            artifact_ids=explicit_artifacts,
+            use_server_context=use_server_context,
+        )
+        effective_messages = (
+            context_package.assembled_messages if context_package is not None else messages
+        )
+        context_meta = context_package.context_meta if context_package is not None else None
 
         model_row, gen_req, routing_decision = await self.prepare_execution(
             db,
             actor=actor,
             requested_model=requested_model,
-            messages=messages,
+            messages=effective_messages,
             stream=True,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -743,7 +822,7 @@ class CoreInferenceService:
         model_row = await self._reverify_pre_execution(
             db,
             model_id=model_row.id,
-            messages=messages,
+            messages=effective_messages,
             stream=True,
             tools=tools,
             response_format=response_format,
@@ -753,7 +832,7 @@ class CoreInferenceService:
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
         engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
         _, inferred_mods = infer_requirements(
-            messages=messages,
+            messages=effective_messages,
             stream=True,
             tools=tools,
             response_format=response_format,
@@ -804,16 +883,18 @@ class CoreInferenceService:
                             request_id=captured_request_id,
                             execution_id=exec_id,
                             idempotency_key=idempotency_key,
-                            artifact_ids=produced_artifacts,
+                            artifact_ids=explicit_artifacts,
                             external_operation_id=external_operation_id,
                             operation_type=op_type,
                             engine_id=engine_id,
+                            context_meta=context_meta,
                         )
                         finalized = True
                         chunk.execution_id = exec_id
                         chunk.request_id = captured_request_id
                         chunk.message_id = msg_id
                         chunk.external_operation_id = ext_op_id
+                        chunk.context_meta = context_meta
                         chunk.measurement_quality = (
                             chunk.metrics.measurement_quality
                             if chunk.metrics
@@ -862,10 +943,11 @@ class CoreInferenceService:
                             request_id=captured_request_id,
                             execution_id=exec_id,
                             idempotency_key=idempotency_key,
-                            artifact_ids=produced_artifacts,
+                            artifact_ids=explicit_artifacts,
                             external_operation_id=external_operation_id,
                             operation_type=op_type,
                             engine_id=engine_id,
+                            context_meta=context_meta,
                         )
 
         return model_row, _observed_stream(), routing_decision

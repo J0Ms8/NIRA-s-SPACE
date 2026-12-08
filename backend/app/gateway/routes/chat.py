@@ -80,6 +80,7 @@ class NiraCompletionMetadata(BaseModel):
     artifact_ids: list[uuid.UUID] = Field(default_factory=list)
     measurement_quality: MetricProvenance = "unavailable"
     external_operation_id: str | None = None
+    context_meta: dict[str, Any] | None = None
     metrics: InferenceMetrics
     routing: RoutingDecision | None = None
 
@@ -110,10 +111,12 @@ async def _build_idempotent_replay(
     requested_model: str,
 ) -> ChatCompletionResponse:
     content = ""
+    context_meta: dict[str, Any] | None = None
     if existing.message_id is not None:
         msg = await db.get(Message, existing.message_id)
         if msg is not None:
             content = msg.content
+            context_meta = msg.context_meta
     tu = existing.token_usage or {}
     quality: MetricProvenance = (
         existing.measurement_quality  # type: ignore[assignment]
@@ -175,6 +178,7 @@ async def _build_idempotent_replay(
             artifact_ids=artifact_uuids,
             measurement_quality=quality,
             external_operation_id=existing.external_operation_id,
+            context_meta=context_meta,
             metrics=metrics,
             routing=None,
         ),
@@ -379,6 +383,8 @@ async def _sse_generator(
                     chunk.metrics.measurement_quality if chunk.metrics else "unavailable"
                 )
                 nira_chunk["external_operation_id"] = chunk.external_operation_id
+                if chunk.context_meta is not None:
+                    nira_chunk["context_meta"] = chunk.context_meta
             payload: dict[str, Any] = {
                 "id": chunk.id,
                 "object": "chat.completion.chunk",
@@ -476,6 +482,7 @@ async def chat_completions(
                 execution_id=exec_id,
                 idempotency_key=idempotency_key,
                 artifact_ids=produced_artifacts,
+                use_server_context=payload.use_server_context,
             )
         except InferenceError as exc:
             raise _map_inference_error(exc) from exc
@@ -550,6 +557,7 @@ async def chat_completions(
             artifact_ids=produced_artifacts,
             measurement_quality=result.measurement_quality,
             external_operation_id=result.external_operation_id,
+            context_meta=result.context_meta,
             metrics=result.metrics,
             routing=routing_decision,
         ),
