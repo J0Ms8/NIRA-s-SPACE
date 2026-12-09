@@ -109,8 +109,20 @@ def test_register_login_refresh_api_keys_and_user_isolation(tmp_path: Path) -> N
         assert me_key.json()["auth_type"] == "api_key"
         assert me_key.json()["email"] == "admin@example.com"
 
-        # User 2 cannot revoke Admin's API key
-        user_headers = {"Authorization": f"Bearer {refresh_res.json()['access_token']}"}
+        # Refresh reuse revoked active sessions -> rotated token is rejected (SE-05)
+        revoked_me = client.get(
+            "/api/v1/auth/me",
+            headers={"Authorization": f"Bearer {refresh_res.json()['access_token']}"},
+        )
+        assert revoked_me.status_code == 401
+
+        # Re-login User 2 -> User 2 cannot revoke Admin's API key (anti-enumeration 404)
+        relogin_user = client.post(
+            "/api/v1/auth/login",
+            json={"email": "user@example.com", "password": "StrongPassword123!"},
+        )
+        assert relogin_user.status_code == 200
+        user_headers = {"Authorization": f"Bearer {relogin_user.json()['access_token']}"}
         revoke_forbidden = client.delete(
             f"/api/v1/auth/api-keys/{created_key['id']}", headers=user_headers
         )

@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.settings import Settings
 from app.gateway.auth.security import decode_token, sha256_hex
 from app.storage.db import get_db_session
-from app.storage.models import ApiKey, User
+from app.storage.models import ApiKey, Session, User
 
 
 @dataclass
@@ -161,7 +161,7 @@ async def get_current_actor(
         except jwt.PyJWTError as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Invalid or expired token: {exc}",
+                detail="Invalid or expired token",
             ) from exc
         if payload.get("type") != "access":
             raise HTTPException(
@@ -178,6 +178,34 @@ async def get_current_actor(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found or inactive"
             )
+        raw_sid = payload.get("sid")
+        if raw_sid is not None:
+            try:
+                sid_uuid = uuid.UUID(str(raw_sid))
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session revoked or expired",
+                ) from exc
+            session_row = await db.get(Session, sid_uuid)
+            if (
+                not session_row
+                or session_row.user_id != user.id
+                or session_row.revoked_at is not None
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session revoked or expired",
+                )
+            now = datetime.now(UTC)
+            exp = session_row.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session revoked or expired",
+                )
         role_scopes = default_scopes_for_role(user.role)
         raw_claim_scopes = payload.get("scopes")
         if isinstance(raw_claim_scopes, list) and all(

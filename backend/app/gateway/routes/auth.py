@@ -2,6 +2,7 @@ import hmac
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -9,7 +10,13 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
-from app.gateway.auth.dependencies import AuthActor, get_db, get_settings_dep, require_scopes
+from app.gateway.auth.dependencies import (
+    AuthActor,
+    actor_has_scope,
+    get_db,
+    get_settings_dep,
+    require_scopes,
+)
 from app.gateway.auth.schemas import (
     ApiKeyCreatedResponse,
     ApiKeySummaryResponse,
@@ -30,7 +37,11 @@ from app.gateway.auth.security import (
     sha256_hex,
     verify_password,
 )
-from app.gateway.middleware.rate_limit import enforce_auth_rate_limit, enforce_rate_limit
+from app.gateway.middleware.rate_limit import (
+    enforce_auth_rate_limit,
+    enforce_rate_limit,
+    resolve_client_ip,
+)
 from app.observability.audit import write_audit_log
 from app.storage.models import ApiKey, Session, User
 
@@ -44,12 +55,29 @@ _PRIVILEGED_API_KEY_SCOPES = {
     "system:write",
     "models:*",
     "models:write",
+    "users:*",
+    "users:read",
+    "users:write",
+    "usage:*",
+    "usage:write",
     "admin",
+    "admin:*",
+    "auth:*",
 }
 
 
+@lru_cache(maxsize=1)
+def _get_dummy_password_hash() -> str:
+    return hash_password("nira-constant-time-dummy-password-0001")
+
+
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    if not request.client or not request.client.host:
+        return None
+    settings = getattr(request.app.state, "settings", None)
+    if settings is not None:
+        return resolve_client_ip(request, settings)
+    return request.client.host
 
 
 async def _record_denied_audit(
@@ -92,7 +120,10 @@ async def _issue_session_tokens(
 ) -> TokenResponse:
     session_id = uuid.uuid4()
     access_token, expires_in = create_access_token(
-        user_id=str(user.id), role=user.role, settings=settings
+        user_id=str(user.id),
+        role=user.role,
+        settings=settings,
+        session_id=str(session_id),
     )
     refresh_token, refresh_exp = create_refresh_token(
         user_id=str(user.id), session_id=str(session_id), settings=settings
@@ -265,7 +296,14 @@ async def login(
 ) -> TokenResponse:
     normalized_email = payload.email.strip().lower()
     user = await db.scalar(select(User).where(User.email == normalized_email))
-    if not user or not verify_password(payload.password, user.password_hash):
+    if user is None:
+        # Constant-time Argon2 verification to mitigate email enumeration timing oracle.
+        verify_password(payload.password, _get_dummy_password_hash())
+        password_ok = False
+    else:
+        password_ok = verify_password(payload.password, user.password_hash)
+
+    if not user or not password_ok:
         await _record_denied_audit(
             request,
             action="auth.login",
@@ -303,6 +341,55 @@ async def login(
     )
 
 
+async def _handle_refresh_reuse(
+    *,
+    request: Request,
+    db: AsyncSession,
+    session: Session,
+    now: datetime,
+) -> None:
+    """Revoke all active sessions for the user when refresh token reuse or race is detected."""
+    session_factory = getattr(request.app.state, "session_factory", None)
+    if session_factory is not None:
+        try:
+            async with session_factory() as rev_db:
+                await rev_db.execute(
+                    update(Session)
+                    .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
+                    .values(revoked_at=now)
+                )
+                await write_audit_log(
+                    rev_db,
+                    action="auth.refresh.reuse_detected",
+                    resource_type="session",
+                    resource_id=str(session.id),
+                    status="denied",
+                    user_id=session.user_id,
+                    ip_address=_client_ip(request),
+                    details={"reason": "revoked_refresh_token_reused"},
+                )
+                await rev_db.commit()
+        except Exception:
+            logger.exception("Failed persisting refresh reuse revocation")
+    else:
+        await db.execute(
+            update(Session)
+            .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await write_audit_log(
+            db,
+            action="auth.refresh.reuse_detected",
+            resource_type="session",
+            resource_id=str(session.id),
+            status="denied",
+            user_id=session.user_id,
+            ip_address=_client_ip(request),
+            details={"reason": "revoked_refresh_token_reused"},
+        )
+        await db.commit()
+
+
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh_session(
     payload: RefreshRequest,
@@ -324,7 +411,11 @@ async def refresh_session(
         )
 
     token_hash = sha256_hex(payload.refresh_token)
-    session = await db.scalar(select(Session).where(Session.refresh_token_hash == token_hash))
+    stmt = select(Session).where(Session.refresh_token_hash == token_hash)
+    bind = db.bind
+    if bind is not None and getattr(getattr(bind, "dialect", None), "name", "") != "sqlite":
+        stmt = stmt.with_for_update()
+    session = await db.scalar(stmt)
     now = datetime.now(UTC)
     if not session:
         await _record_denied_audit(
@@ -338,46 +429,7 @@ async def refresh_session(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
         )
     if session.revoked_at is not None:
-        # Refresh token reuse detected: revoke all active sessions for the user and audit.
-        session_factory = getattr(request.app.state, "session_factory", None)
-        if session_factory is not None:
-            try:
-                async with session_factory() as rev_db:
-                    await rev_db.execute(
-                        update(Session)
-                        .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
-                        .values(revoked_at=now)
-                    )
-                    await write_audit_log(
-                        rev_db,
-                        action="auth.refresh.reuse_detected",
-                        resource_type="session",
-                        resource_id=str(session.id),
-                        status="denied",
-                        user_id=session.user_id,
-                        ip_address=_client_ip(request),
-                        details={"reason": "revoked_refresh_token_reused"},
-                    )
-                    await rev_db.commit()
-            except Exception:
-                logger.exception("Failed persisting refresh reuse revocation")
-        else:
-            await db.execute(
-                update(Session)
-                .where(Session.user_id == session.user_id, Session.revoked_at.is_(None))
-                .values(revoked_at=now)
-            )
-            await write_audit_log(
-                db,
-                action="auth.refresh.reuse_detected",
-                resource_type="session",
-                resource_id=str(session.id),
-                status="denied",
-                user_id=session.user_id,
-                ip_address=_client_ip(request),
-                details={"reason": "revoked_refresh_token_reused"},
-            )
-            await db.commit()
+        await _handle_refresh_reuse(request=request, db=db, session=session, now=now)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
         )
@@ -403,8 +455,20 @@ async def refresh_session(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive or missing"
         )
 
-    # Rotate refresh session and issue replacement in one atomic commit
-    session.revoked_at = now
+    # Atomically claim the refresh session so concurrent rotation requests cannot race.
+    claim_res = await db.execute(
+        update(Session)
+        .where(Session.id == session.id, Session.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    if (claim_res.rowcount or 0) == 0:
+        await db.rollback()
+        await _handle_refresh_reuse(request=request, db=db, session=session, now=now)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Session revoked or not found"
+        )
+    db.expire(session)
+
     return await _issue_session_tokens(
         db=db, user=user, request=request, settings=settings, commit=True
     )
@@ -529,8 +593,31 @@ async def create_api_key(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="API key must declare at least one scope",
         )
+    if actor.auth_type == "api_key":
+        if not actor_has_scope(actor, "auth:keys"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="API keys must hold 'auth:keys' scope to mint new API keys",
+            )
+        actor_granted = {s.strip().lower() for s in actor.scopes if s and s.strip()}
+        unauthorized = [
+            s
+            for s in cleaned_scopes
+            if (s == "*" and "*" not in actor_granted) or not actor_has_scope(actor, s)
+        ]
+        if unauthorized:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"API key cannot grant scopes outside its own authority: {unauthorized}",
+            )
+
     if actor.role != "admin":
-        forbidden = [s for s in cleaned_scopes if s in _PRIVILEGED_API_KEY_SCOPES]
+        forbidden = [
+            s
+            for s in cleaned_scopes
+            if s in _PRIVILEGED_API_KEY_SCOPES
+            or s.startswith(("admin:", "system:", "users:"))
+        ]
         if forbidden:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -562,8 +649,13 @@ async def create_api_key(
         resource_id=str(api_key.id),
         status="success",
         user_id=actor.user_id,
+        api_key_id=actor.api_key_id or api_key.id,
         ip_address=_client_ip(request),
-        details={"prefix": prefix, "scopes": cleaned_scopes},
+        details={
+            "prefix": prefix,
+            "scopes": cleaned_scopes,
+            "created_api_key_id": str(api_key.id),
+        },
     )
     await db.commit()
     return ApiKeyCreatedResponse(
@@ -630,6 +722,8 @@ async def revoke_api_key(
         resource_id=str(api_key.id),
         status="success",
         user_id=actor.user_id,
+        api_key_id=actor.api_key_id or api_key.id,
         ip_address=_client_ip(request),
+        details={"revoked_api_key_id": str(api_key.id)},
     )
     await db.commit()

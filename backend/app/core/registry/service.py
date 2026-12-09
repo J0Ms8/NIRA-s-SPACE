@@ -9,7 +9,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.model_profiles import GPUAssignment, ModelModalities, load_model_profiles
 from app.config.settings import Settings
+from app.core.registry.discovery import RuntimeModelDiscoveryProvider, normalize_model_slug
 from app.core.registry.schemas import (
+    DiscoveredModelItem,
+    ModelDiscoveryResponse,
     ModelPublicResponse,
     ModelRegisterRequest,
     ModelsHealthResponse,
@@ -192,6 +195,7 @@ class ModelRegistryService:
             return 0
 
         inserted = 0
+        reconciled = 0
         for entry in profile.models:
             endpoint = _resolve_endpoint_placeholders(entry.endpoint, self.settings)
             existing = await db.get(ModelRecordORM, entry.id)
@@ -214,6 +218,54 @@ class ModelRegistryService:
                 existing.max_concurrency = entry.max_concurrency
                 existing.experimental_local = entry.experimental_local
                 existing.inference_config = dict(entry.inference_config)
+
+                # Production never auto-promotes governance lifecycle flags on existing rows.
+                if self.settings.environment in ("development", "test"):
+                    if entry.status == "available":
+                        target_status = (
+                            "available"
+                            if existing.runtime_available and existing.health_status == "healthy"
+                            else "configured"
+                        )
+                        changed = (
+                            existing.download_status != "downloaded"
+                            or existing.validation_status != "validated"
+                            or existing.availability_status != "available"
+                            or not existing.enabled
+                            or existing.status != target_status
+                        )
+                        existing.download_status = "downloaded"
+                        existing.validation_status = "validated"
+                        existing.availability_status = "available"
+                        existing.enabled = True
+                        existing.status = target_status
+                        if changed:
+                            reconciled += 1
+                    else:
+                        target_avail = (
+                            existing.availability_status
+                            if existing.availability_status in ("catalogued", "unavailable")
+                            else ("unavailable" if entry.status == "unavailable" else "catalogued")
+                        )
+                        target_status = (
+                            "unavailable"
+                            if entry.status == "unavailable"
+                            else (
+                                "configured"
+                                if existing.status == "available"
+                                else existing.status
+                            )
+                        )
+                        changed = (
+                            existing.enabled
+                            or existing.availability_status != target_avail
+                            or existing.status != target_status
+                        )
+                        existing.enabled = False
+                        existing.availability_status = target_avail
+                        existing.status = target_status
+                        if changed:
+                            reconciled += 1
                 continue
             is_dev_ready = (
                 self.settings.environment in ("development", "test")
@@ -255,7 +307,140 @@ class ModelRegistryService:
             db.add(row)
             inserted += 1
         await db.flush()
-        return inserted
+        return inserted + reconciled
+
+    async def discover_from_runtimes(
+        self,
+        db: AsyncSession,
+        *,
+        include_vllm: bool = False,
+    ) -> ModelDiscoveryResponse:
+        """Discover models from reachable runtimes and register uncatalogued ones non-routably."""
+        provider = RuntimeModelDiscoveryProvider(
+            self.settings,
+            adapter_manager=self.adapter_manager,
+            include_vllm=include_vllm,
+        )
+        discovery = await provider.discover_runtime_models(include_vllm=include_vllm)
+
+        existing_rows = await self.list_models(db)
+        existing_by_id = {r.id: r for r in existing_rows}
+        existing_by_runtime = {(r.runtime, r.runtime_model_id): r for r in existing_rows}
+
+        now = datetime.now(UTC)
+        items: list[DiscoveredModelItem] = []
+        registered_new_count = 0
+        already_registered_count = 0
+
+        default_max_vram = (
+            float(self.settings.local_gpu_max_vram_gb)
+            if self.settings.environment in ("development", "test")
+            else 141.0
+        )
+
+        for found in discovery.models:
+            slug = normalize_model_slug(found.runtime_model_id)
+            existing = existing_by_runtime.get(
+                (found.runtime, found.runtime_model_id)
+            ) or existing_by_id.get(slug)
+
+            if existing is not None:
+                already_registered_count += 1
+                items.append(
+                    DiscoveredModelItem(
+                        model_id=existing.id,
+                        name=existing.name,
+                        runtime=existing.runtime,
+                        runtime_model_id=existing.runtime_model_id,
+                        registration_status="already_registered",
+                        enabled=existing.enabled,
+                        routable=is_model_governance_routable(existing),
+                        status=existing.status,
+                        download_status=existing.download_status,
+                        validation_status=existing.validation_status,
+                        availability_status=existing.availability_status,
+                        modalities=ModelModalities.model_validate(existing.modalities),
+                        capabilities=list(existing.capabilities or []),
+                        context_window=existing.context_window,
+                        quantization=existing.quantization,
+                    )
+                )
+                continue
+
+            row = ModelRecordORM(
+                id=slug,
+                name=found.runtime_model_id,
+                description=(
+                    f"Discovered from {found.runtime} runtime ({found.runtime_model_id}); "
+                    "awaiting validation and admin approval."
+                ),
+                provider=found.runtime,
+                runtime=found.runtime,
+                runtime_model_id=found.runtime_model_id,
+                endpoint=found.endpoint,
+                modalities=found.modalities.model_dump(),
+                capabilities=list(found.capabilities),
+                estimated_size_gb=found.estimated_size_gb,
+                estimated_vram_gb=found.estimated_vram_gb,
+                quantization=found.quantization,
+                gpu_assignment={
+                    "device_ids": [0],
+                    "tensor_parallel_size": 1,
+                    "nvlink_required": False,
+                    "max_vram_gb": default_max_vram,
+                },
+                residency_policy="resident_on_demand",
+                # Strictly non-routable until validated and approved by admin
+                status="configured",
+                enabled=False,
+                runtime_available=True,
+                is_active=found.loaded_in_memory,
+                health_status="healthy",
+                priority=50,
+                context_window=found.context_window,
+                max_concurrency=1,
+                experimental_local=False,
+                inference_config={},
+                model_family=found.family,
+                parameter_count=found.parameter_size,
+                download_status="downloaded",
+                validation_status="unvalidated",
+                availability_status="catalogued",
+                last_health_check_at=now,
+            )
+            db.add(row)
+            existing_by_id[slug] = row
+            existing_by_runtime[(found.runtime, found.runtime_model_id)] = row
+            registered_new_count += 1
+            items.append(
+                DiscoveredModelItem(
+                    model_id=row.id,
+                    name=row.name,
+                    runtime=row.runtime,
+                    runtime_model_id=row.runtime_model_id,
+                    registration_status="registered",
+                    enabled=False,
+                    routable=False,
+                    status=row.status,
+                    download_status=row.download_status,
+                    validation_status=row.validation_status,
+                    availability_status=row.availability_status,
+                    modalities=found.modalities,
+                    capabilities=list(found.capabilities),
+                    context_window=row.context_window,
+                    quantization=row.quantization,
+                )
+            )
+
+        await db.flush()
+        return ModelDiscoveryResponse(
+            runtime_reachable=discovery.runtime_reachable,
+            discovered_count=len(discovery.models),
+            registered_new_count=registered_new_count,
+            already_registered_count=already_registered_count,
+            items=items,
+            errors=discovery.errors,
+        )
 
     async def list_models(
         self,
@@ -453,6 +638,17 @@ class ModelRegistryService:
                     detail="No runtime endpoint configured",
                 )
                 continue
+            if not self.adapter_manager.supports_runtime(row.runtime):
+                endpoint_probes[key] = RuntimeHealth(
+                    runtime=row.runtime,
+                    endpoint=row.endpoint,
+                    healthy=False,
+                    status="unavailable",
+                    source="unavailable",
+                    latency_ms={"value": None, "unit": "ms", "source": "unavailable"},
+                    detail=f"No active adapter registered for runtime '{row.runtime}'",
+                )
+                continue
             try:
                 adapter = self.adapter_manager.get_adapter(row.runtime, row.endpoint)
                 endpoint_probes[key] = await adapter.health_check()
@@ -476,7 +672,11 @@ class ModelRegistryService:
                 row.runtime_available = False
                 row.is_active = False
                 row.health_status = "unavailable"
-                row.status = "disabled" if not row.enabled else "unavailable"
+                row.status = (
+                    "disabled"
+                    if (not row.enabled or row.availability_status == "disabled")
+                    else "unavailable"
+                )
                 continue
 
             in_runtime = row.runtime_model_id in probe.available_models
@@ -484,10 +684,15 @@ class ModelRegistryService:
             row.runtime_available = in_runtime
             row.is_active = in_memory
             row.health_status = "healthy" if in_runtime else "unavailable"
-            if not row.enabled:
+            if not row.enabled or row.availability_status == "disabled":
                 row.status = "disabled"
             elif in_runtime:
-                row.status = "available"
+                governance_approved = (
+                    row.download_status == "downloaded"
+                    and row.validation_status == "validated"
+                    and row.availability_status == "available"
+                )
+                row.status = "available" if governance_approved else "configured"
             else:
                 row.status = "unavailable"
 

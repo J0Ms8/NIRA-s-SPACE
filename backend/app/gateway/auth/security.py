@@ -36,6 +36,7 @@ def create_access_token(
     user_id: str,
     role: str,
     settings: Settings,
+    session_id: str | None = None,
 ) -> tuple[str, int]:
     expires_delta = timedelta(minutes=settings.jwt_access_token_expire_minutes)
     now = datetime.now(UTC)
@@ -47,6 +48,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
     }
+    if session_id is not None:
+        payload["sid"] = session_id
     token = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
     return token, int(expires_delta.total_seconds())
 

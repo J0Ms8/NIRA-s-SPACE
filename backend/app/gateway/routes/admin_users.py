@@ -1,17 +1,17 @@
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.gateway.auth.dependencies import AuthActor, get_db, require_admin, require_scopes
 from app.gateway.middleware.rate_limit import enforce_rate_limit
 from app.observability.audit import write_audit_log
-from app.storage.models import User
+from app.storage.models import ApiKey, Session, User
 
 router = APIRouter(prefix="/api/v1/admin/users", tags=["Admin Users"])
 
@@ -74,11 +74,16 @@ async def update_admin_user(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     changes: dict[str, Any] = {}
+    revoke_credentials = False
     if "is_active" in payload.model_fields_set and payload.is_active is not None:
+        if payload.is_active is False:
+            revoke_credentials = True
         user.is_active = payload.is_active
         changes["is_active"] = payload.is_active
 
     if "role" in payload.model_fields_set and payload.role is not None:
+        if payload.role != user.role:
+            revoke_credentials = True
         user.role = payload.role
         changes["role"] = payload.role
 
@@ -95,6 +100,20 @@ async def update_admin_user(
                 )
         user.external_user_id = cleaned
         changes["external_user_id"] = cleaned
+
+    if revoke_credentials:
+        now = datetime.now(UTC)
+        await db.execute(
+            update(Session)
+            .where(Session.user_id == user.id, Session.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        await db.execute(
+            update(ApiKey)
+            .where(ApiKey.user_id == user.id, ApiKey.revoked_at.is_(None))
+            .values(revoked_at=now)
+        )
+        changes["credentials_revoked"] = True
 
     try:
         await db.flush()

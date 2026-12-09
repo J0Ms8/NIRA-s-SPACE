@@ -177,3 +177,34 @@ class ModelsHealthResponse(BaseModel):
     checked_at: datetime
     runtimes: list[RuntimeHealthSummary]
     models: list[ModelPublicResponse]
+
+
+class ModelDiscoverRequest(BaseModel):
+    include_vllm: bool = False
+
+
+class DiscoveredModelItem(BaseModel):
+    model_id: str
+    name: str
+    runtime: str
+    runtime_model_id: str
+    registration_status: Literal["registered", "already_registered"]
+    enabled: bool
+    routable: bool
+    status: str
+    download_status: str
+    validation_status: str
+    availability_status: str
+    modalities: ModelModalities
+    capabilities: list[str]
+    context_window: int | None = None
+    quantization: str = "unknown"
+
+
+class ModelDiscoveryResponse(BaseModel):
+    runtime_reachable: bool
+    discovered_count: int
+    registered_new_count: int
+    already_registered_count: int
+    items: list[DiscoveredModelItem] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)

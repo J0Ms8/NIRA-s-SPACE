@@ -5,6 +5,7 @@ from typing import Any
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -213,7 +214,7 @@ class FileRecord(Base):
     )
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
-    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     storage_backend: Mapped[str] = mapped_column(String(32), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(512), unique=True, nullable=False)
@@ -305,6 +306,9 @@ class DocumentChunk(Base):
 
 class Task(Base):
     __tablename__ = "tasks"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_tasks_user_idempotency"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -313,19 +317,36 @@ class Task(Base):
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True
     )
+    execution_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, index=True, nullable=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    engine_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     task_type: Mapped[str] = mapped_column(String(64), nullable=False)
     queue_lane: Mapped[str] = mapped_column(String(32), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", index=True, nullable=False)
     priority: Mapped[int] = mapped_column(Integer, default=50, nullable=False)
     assigned_model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    progress_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_retries: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    timeout_seconds: Mapped[float] = mapped_column(Float, default=300.0, nullable=False)
     input_payload: Mapped[dict[str, Any]] = mapped_column(
         PortableJSON, default=dict, nullable=False
     )
     result_payload: Mapped[dict[str, Any] | None] = mapped_column(PortableJSON, nullable=True)
+    output_artifact_ids: Mapped[list[Any]] = mapped_column(
+        PortableJSON, default=list, nullable=False
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancel_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
 
 
 class AgentRun(Base):

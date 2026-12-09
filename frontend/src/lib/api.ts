@@ -13,7 +13,11 @@ import type {
   ConversationUpdateRequest,
   CreateApiKeyRequest,
   DecisionEngineHealth,
+  EmbeddingsRequest,
+  EmbeddingsResponse,
   FileRecord,
+  ModelDiscoverRequest,
+  ModelDiscoveryResponse,
   ModelPublicResponse,
   ModelsHealthResponse,
   ModelUpdateRequest,
@@ -28,16 +32,58 @@ import type {
   SseErrorPayload,
   SseStartEvent,
   SystemHealthResponse,
+  TaskAudioSpeechRequest,
+  TaskAudioTranscribeRequest,
+  TaskImageCreateRequest,
+  TaskListResponse,
+  TaskResponse,
+  TaskVideoCreateRequest,
   TokenResponse,
   UsageSummaryResponse,
   UserMeResponse,
 } from "@/types/api";
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "http://localhost:8000";
+declare global {
+  interface Window {
+    __NIRA_CONFIG__?: {
+      apiBaseUrl?: string;
+    };
+  }
+}
 
-const ACCESS_TOKEN_KEY = "nira_access_token";
-const REFRESH_TOKEN_KEY = "nira_refresh_token";
+function normalizeBaseUrl(raw: string | undefined | null): string {
+  return (raw ?? "").trim().replace(/\/+$/, "");
+}
+
+function isLocalhostBaseUrl(url: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(url);
+}
+
+export function getApiBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    const runtimeUrl = normalizeBaseUrl(window.__NIRA_CONFIG__?.apiBaseUrl);
+    if (runtimeUrl) {
+      return runtimeUrl;
+    }
+  }
+  const serverRuntimeUrl = normalizeBaseUrl(process.env.NIRA_PUBLIC_API_URL);
+  if (serverRuntimeUrl) {
+    return serverRuntimeUrl;
+  }
+  const envPublicUrl = normalizeBaseUrl(process.env.NEXT_PUBLIC_API_BASE_URL);
+  if (envPublicUrl) {
+    if (process.env.NODE_ENV === "production" && isLocalhostBaseUrl(envPublicUrl)) {
+      return "";
+    }
+    return envPublicUrl;
+  }
+  return process.env.NODE_ENV === "development" ? "http://localhost:8000" : "";
+}
+
+export const API_BASE_URL = getApiBaseUrl();
+
+export const ACCESS_TOKEN_KEY = "nira_access_token";
+export const REFRESH_TOKEN_KEY = "nira_refresh_token";
 
 export class ApiError extends Error {
   status: number;
@@ -107,15 +153,19 @@ let inFlightRefresh: Promise<TokenResponse | null> | null = null;
 
 async function performRefreshToken(refreshToken: string): Promise<TokenResponse | null> {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+    const res = await fetch(`${getApiBaseUrl()}/api/v1/auth/refresh`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ refresh_token: refreshToken }),
       cache: "no-store",
     });
     if (!res.ok) {
-      clearStoredTokens();
-      emitAuthEvent({ type: "expired" });
+      // Only clear stored session on explicit invalid/expired auth rejection (401/403).
+      // Preserve tokens across transient 429/5xx outages so users are not logged out.
+      if (res.status === 401 || res.status === 403) {
+        clearStoredTokens();
+        emitAuthEvent({ type: "expired" });
+      }
       return null;
     }
     const tokens = (await res.json()) as TokenResponse;
@@ -127,6 +177,34 @@ async function performRefreshToken(refreshToken: string): Promise<TokenResponse 
   }
 }
 
+async function runCoordinatedRefresh(initialRefreshToken: string): Promise<TokenResponse | null> {
+  const execute = async (): Promise<TokenResponse | null> => {
+    const latest = getStoredTokens();
+    if (!latest.refreshToken) {
+      return null;
+    }
+    if (latest.refreshToken !== initialRefreshToken && latest.accessToken) {
+      const syncedTokens: TokenResponse = {
+        access_token: latest.accessToken,
+        refresh_token: latest.refreshToken,
+        token_type: "bearer",
+        expires_in: 0,
+        user_id: "",
+        email: "",
+        role: "",
+      };
+      emitAuthEvent({ type: "refreshed", tokens: syncedTokens });
+      return syncedTokens;
+    }
+    return performRefreshToken(latest.refreshToken);
+  };
+
+  if (typeof navigator !== "undefined" && navigator.locks?.request) {
+    return navigator.locks.request("nira_auth_refresh", execute);
+  }
+  return execute();
+}
+
 export async function refreshAuthSingleFlight(): Promise<TokenResponse | null> {
   if (inFlightRefresh) {
     return inFlightRefresh;
@@ -135,7 +213,7 @@ export async function refreshAuthSingleFlight(): Promise<TokenResponse | null> {
   if (!refreshToken) {
     return null;
   }
-  inFlightRefresh = performRefreshToken(refreshToken).finally(() => {
+  inFlightRefresh = runCoordinatedRefresh(refreshToken).finally(() => {
     inFlightRefresh = null;
   });
   return inFlightRefresh;
@@ -145,6 +223,7 @@ const NO_REFRESH_PATHS = new Set([
   "/api/v1/auth/login",
   "/api/v1/auth/register",
   "/api/v1/auth/refresh",
+  "/api/v1/auth/logout",
 ]);
 
 async function parseErrorDetail(res: Response): Promise<string> {
@@ -187,7 +266,7 @@ async function fetchWithAuthRetry(
         headers.set("Authorization", `Bearer ${token}`);
       }
     }
-    return fetch(`${API_BASE_URL}${path}`, {
+    return fetch(`${getApiBaseUrl()}${path}`, {
       ...options,
       headers,
       cache: "no-store",
@@ -514,6 +593,11 @@ export const niraApi = {
   },
   getModelsHealth: () =>
     apiRequest<ModelsHealthResponse>("/api/v1/models/health"),
+  discoverModels: (payload?: ModelDiscoverRequest) =>
+    apiRequest<ModelDiscoveryResponse>("/api/v1/models/discover", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
   getModel: (modelId: string) =>
     apiRequest<ModelPublicResponse>(
       `/api/v1/models/${encodeURIComponent(modelId)}`
@@ -747,5 +831,52 @@ export const niraApi = {
     apiRequest<RetentionPolicy[]>("/api/v1/admin/retention-policies", {
       method: "PUT",
       body: JSON.stringify(policies),
+    }),
+
+  // Embeddings & Async Media/Audio Tasks (Wave 1)
+  createEmbeddings: (payload: EmbeddingsRequest) =>
+    apiRequest<EmbeddingsResponse>("/api/v1/embeddings", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitImageTask: (payload: TaskImageCreateRequest) =>
+    apiRequest<TaskResponse>("/api/v1/tasks/media/image", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitVideoTask: (payload: TaskVideoCreateRequest) =>
+    apiRequest<TaskResponse>("/api/v1/tasks/media/video", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitTranscribeTask: (payload: TaskAudioTranscribeRequest) =>
+    apiRequest<TaskResponse>("/api/v1/tasks/audio/transcribe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitSpeechTask: (payload: TaskAudioSpeechRequest) =>
+    apiRequest<TaskResponse>("/api/v1/tasks/audio/speech", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listTasks: (params?: {
+    limit?: number;
+    offset?: number;
+    status?: string;
+    task_type?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+    if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+    if (params?.status) qs.set("status", params.status);
+    if (params?.task_type) qs.set("task_type", params.task_type);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiRequest<TaskListResponse>(`/api/v1/tasks${suffix}`);
+  },
+  getTask: (taskId: string) =>
+    apiRequest<TaskResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}`),
+  cancelTask: (taskId: string) =>
+    apiRequest<TaskResponse>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
     }),
 };

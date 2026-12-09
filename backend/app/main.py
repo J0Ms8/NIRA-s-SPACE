@@ -11,18 +11,23 @@ from app.core.context.conversations import ConversationService, MessageService
 from app.core.context.manager import ContextManagerService
 from app.core.inference_service import CoreInferenceService
 from app.core.metering.service import OperationMeteringService
+from app.core.rag.service import RagService
 from app.core.registry.service import ModelRegistryService
 from app.core.router.service import NiraRouterService
+from app.core.tasks.service import AsyncTaskService
+from app.gateway.middleware.error_handlers import register_exception_handlers
 from app.gateway.middleware.rate_limit import RateLimiter
 from app.gateway.middleware.request_context import RequestContextMiddleware
 from app.gateway.routes.admin_users import router as admin_users_router
 from app.gateway.routes.auth import router as auth_router
 from app.gateway.routes.chat import router as chat_router
 from app.gateway.routes.conversations import router as conversations_router
+from app.gateway.routes.embeddings import router as embeddings_router
 from app.gateway.routes.files import router as files_router
 from app.gateway.routes.models import router as models_router
 from app.gateway.routes.router import router as router_api_router
 from app.gateway.routes.system import router as system_router
+from app.gateway.routes.tasks import router as tasks_router
 from app.gateway.routes.usage import router as usage_router
 from app.inference.factory import AdapterManager
 from app.integrations.external_platform.gateway import SandboxExternalPlatformAdapter
@@ -60,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     adapter_manager = AdapterManager(
         vllm_api_key=cfg.vllm_api_key,
         vllm_timeout_seconds=cfg.vllm_timeout_seconds,
+        media_timeout_seconds=cfg.media_timeout_seconds,
     )
     model_registry = ModelRegistryService(adapter_manager=adapter_manager, settings=cfg)
     nira_router = NiraRouterService(
@@ -91,17 +97,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         message_service=message_service,
         artifact_manager=artifact_manager,
     )
+    rag_service = RagService(
+        registry=model_registry,
+        adapter_manager=adapter_manager,
+        artifact_manager=artifact_manager,
+        metering_service=metering_service,
+        settings=cfg,
+    )
+    async_task_service = AsyncTaskService(
+        registry=model_registry,
+        adapter_manager=adapter_manager,
+        artifact_manager=artifact_manager,
+        redis_wrapper=redis_wrapper,
+        settings=cfg,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        startup_logger = logging.getLogger("nira.startup")
         try:
             async with session_factory() as db:
                 await model_registry.seed_from_active_profile(db)
                 await db.commit()
+                routable_models = await model_registry.list_models(db, routable_only=True)
+                if not routable_models:
+                    startup_logger.warning(
+                        "Model Registry has 0 routable models after seeding (profile=%s); "
+                        "run POST /api/v1/models/discover and validation before serving inference.",
+                        cfg.active_model_profile,
+                    )
         except Exception as exc:
-            logging.getLogger("nira.startup").warning(
-                "Skipping model profile seed on startup: %s", exc
-            )
+            startup_logger.warning("Skipping model profile seed on startup: %s", exc)
         try:
             await nira_router.warmup()
         except Exception as exc:
@@ -141,7 +167,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.message_service = message_service
     app.state.context_manager = context_manager
     app.state.core_inference = core_inference
+    app.state.rag_service = rag_service
+    app.state.async_task_service = async_task_service
 
+    register_exception_handlers(app)
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -157,6 +186,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(models_router)
     app.include_router(router_api_router)
     app.include_router(chat_router)
+    app.include_router(embeddings_router)
+    app.include_router(tasks_router)
     app.include_router(conversations_router)
     app.include_router(files_router)
     app.include_router(usage_router)

@@ -18,6 +18,9 @@ from app.inference.errors import (
 from app.inference.schemas import (
     AdapterCapabilities,
     ChatMessage,
+    EmbeddingData,
+    EmbeddingRequest,
+    EmbeddingResponse,
     GenerationRequest,
     GenerationResponse,
     InferenceMetrics,
@@ -27,7 +30,142 @@ from app.inference.schemas import (
     StreamChunk,
     TokenUsage,
 )
-from app.observability.schemas import MetricValue
+from app.observability.schemas import MetricProvenance, MetricValue
+
+_VLLM_EMBED_MARKERS = (
+    "embed",
+    "bge-m3",
+    "bge-large",
+    "bge-base",
+    "nomic-embed",
+    "mxbai-embed",
+    "e5-",
+)
+_VLLM_RERANK_MARKERS = ("rerank", "bge-reranker")
+_VLLM_VISION_MARKERS = (
+    "qwen3.6",
+    "qwen3-6",
+    "qwen2.5-vl",
+    "qwen2-vl",
+    "qwen3-vl",
+    "-vl",
+    "vl-",
+    "vision",
+    "pixtral",
+    "llava",
+    "internvl",
+    "minicpm-v",
+)
+
+
+def _infer_vllm_model_capabilities(
+    item: dict[str, Any],
+) -> tuple[ModelCapabilities, MetricProvenance]:
+    model_id = str(item.get("id", "")).strip().lower()
+    raw_tasks = item.get("supported_tasks") or item.get("tasks") or item.get("task")
+    raw_caps = item.get("capabilities")
+    raw_mods = item.get("modalities")
+
+    task_tokens: set[str] = set()
+    if isinstance(raw_tasks, str):
+        task_tokens.add(raw_tasks.strip().lower())
+    elif isinstance(raw_tasks, list):
+        task_tokens.update(str(t).strip().lower() for t in raw_tasks if t)
+
+    explicit_source: MetricProvenance = (
+        "measured"
+        if (raw_caps is not None or item.get("supported_tasks") is not None)
+        else "estimated"
+    )
+
+    if isinstance(raw_caps, list):
+        caps = ModelCapabilities.from_list([str(c) for c in raw_caps])
+        return caps, explicit_source
+    if isinstance(raw_caps, dict):
+        return ModelCapabilities.model_validate(raw_caps), explicit_source
+
+    is_embed = bool({"embed", "embedding", "embeddings"} & task_tokens) or any(
+        marker in model_id for marker in _VLLM_EMBED_MARKERS
+    )
+    is_rerank = bool({"score", "rerank", "reranking"} & task_tokens) or any(
+        marker in model_id for marker in _VLLM_RERANK_MARKERS
+    )
+    mod_inputs = (
+        {str(m).strip().lower() for m in raw_mods.get("input", []) if m}
+        if isinstance(raw_mods, dict)
+        else set()
+    )
+    is_vision = (
+        "image" in mod_inputs
+        or "video" in mod_inputs
+        or any(marker in model_id for marker in _VLLM_VISION_MARKERS)
+    )
+
+    if is_embed:
+        return (
+            ModelCapabilities(
+                chat=False,
+                generate=False,
+                streaming=False,
+                tool_calling=False,
+                vision=False,
+                embeddings=True,
+                reranking=False,
+            ),
+            explicit_source,
+        )
+    if is_rerank:
+        return (
+            ModelCapabilities(
+                chat=False,
+                generate=False,
+                streaming=False,
+                tool_calling=False,
+                vision=False,
+                embeddings=False,
+                reranking=True,
+            ),
+            explicit_source,
+        )
+
+    return (
+        ModelCapabilities(
+            chat=True,
+            generate=True,
+            streaming=True,
+            tool_calling=False,
+            vision=is_vision,
+            embeddings=False,
+            reranking=False,
+        ),
+        explicit_source,
+    )
+
+
+def _serialize_vllm_message(msg: ChatMessage) -> dict[str, Any]:
+    dumped = msg.model_dump(exclude_none=True)
+    if not isinstance(msg.content, list):
+        return dumped
+
+    normalized_blocks: list[dict[str, Any]] = []
+    for block in msg.content:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "image_base64":
+            b64_data = str(block.get("data") or block.get("image") or "").strip()
+            if not b64_data:
+                continue
+            if b64_data.startswith("data:"):
+                data_uri = b64_data
+            else:
+                mime = str(block.get("mime_type") or "image/png").strip() or "image/png"
+                data_uri = f"data:{mime};base64,{b64_data}"
+            normalized_blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+        else:
+            normalized_blocks.append(block)
+    dumped["content"] = normalized_blocks
+    return dumped
 
 
 def _validate_endpoint_url(endpoint: str) -> str:
@@ -75,6 +213,7 @@ class VLLMAdapter(InferenceAdapter):
             supports_tool_calling=True,
             supports_vision=True,
             supports_embeddings=True,
+            supports_reranking=False,
             supports_continuous_batching=True,
             supports_tensor_parallelism=True,
             supports_kv_cache_metrics=True,
@@ -217,20 +356,14 @@ class VLLMAdapter(InferenceAdapter):
         results: list[ModelInfo] = []
         for item in raw:
             model_id = item.get("id", "")
+            caps, caps_source = _infer_vllm_model_capabilities(item)
             results.append(
                 ModelInfo(
                     runtime_model_id=model_id,
                     runtime=self.runtime,
                     context_window=item.get("max_model_len"),
-                    # vLLM /v1/models does not expose tool_calling or vision flags reliably
-                    capabilities=ModelCapabilities(
-                        chat=True,
-                        generate=True,
-                        streaming=True,
-                        tool_calling=False,
-                        vision=False,
-                    ),
-                    capabilities_source="estimated",
+                    capabilities=caps,
+                    capabilities_source=caps_source,
                     loaded_in_memory=True,
                     raw_metadata=item,
                 )
@@ -257,7 +390,7 @@ class VLLMAdapter(InferenceAdapter):
 
         payload: dict[str, Any] = {
             "model": request.model,
-            "messages": [m.model_dump(exclude_none=True) for m in messages],
+            "messages": [_serialize_vllm_message(m) for m in messages],
             "stream": stream,
         }
         if stream:
@@ -567,3 +700,58 @@ class VLLMAdapter(InferenceAdapter):
             raise InferenceTimeoutError(f"vLLM chat stream timed out: {exc}") from exc
         except httpx.RequestError as exc:
             raise RuntimeUnavailableError(f"vLLM chat stream unreachable: {exc}") from exc
+
+    async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
+        payload: dict[str, Any] = {
+            "model": request.model,
+            "input": request.input if isinstance(request.input, str) else request.inputs,
+            "encoding_format": request.encoding_format,
+        }
+        if request.dimensions is not None:
+            payload["dimensions"] = request.dimensions
+        if request.extra_options:
+            for k, v in request.extra_options.items():
+                payload.setdefault(k, v)
+
+        start = time.perf_counter()
+        try:
+            resp = await self._client.post(
+                "/v1/embeddings", json=payload, timeout=request.timeout_seconds
+            )
+            elapsed = round((time.perf_counter() - start) * 1000, 2)
+            if resp.status_code >= 400:
+                self._raise_for_http_error(resp, model_name=request.model)
+            data = resp.json()
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError(f"vLLM embeddings timed out: {exc}") from exc
+        except httpx.RequestError as exc:
+            raise RuntimeUnavailableError(f"vLLM embeddings unreachable: {exc}") from exc
+
+        raw_items = data.get("data")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise RuntimeUnavailableError("vLLM /v1/embeddings returned no embedding vectors")
+
+        sorted_items = sorted(raw_items, key=lambda item: int(item.get("index", 0)))
+        emb_data = [
+            EmbeddingData(
+                index=int(item.get("index", idx)),
+                embedding=[float(v) for v in (item.get("embedding") or [])],
+            )
+            for idx, item in enumerate(sorted_items)
+        ]
+        usage = self._parse_usage(data.get("usage"))
+        dims = (
+            len(emb_data[0].embedding)
+            if emb_data and emb_data[0].embedding
+            else request.dimensions
+        )
+        return EmbeddingResponse(
+            id=data.get("id") or f"vllm-emb-{uuid.uuid4().hex[:12]}",
+            model=data.get("model") or request.model,
+            runtime=self.runtime,
+            data=emb_data,
+            dimensions=dims,
+            usage=usage,
+            latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+            measurement_quality=usage.source,
+        )

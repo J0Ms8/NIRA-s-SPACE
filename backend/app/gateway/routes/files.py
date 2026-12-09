@@ -1,4 +1,5 @@
 import json
+import logging
 import uuid
 from datetime import datetime
 from typing import Any
@@ -30,9 +31,34 @@ from app.gateway.middleware.rate_limit import enforce_rate_limit
 from app.inference.errors import ModelNotFoundError
 from app.storage.models import FileRecord, RetentionPolicy
 
+try:
+    from minio.error import MinioException, S3Error
+except ImportError:  # pragma: no cover
+    MinioException = None  # type: ignore[assignment,misc]
+    S3Error = None  # type: ignore[assignment,misc]
+
+try:
+    from urllib3.exceptions import HTTPError as Urllib3HTTPError
+except ImportError:  # pragma: no cover
+    Urllib3HTTPError = None  # type: ignore[assignment,misc]
+
 router = APIRouter(tags=["Files & Artifacts"])
+logger = logging.getLogger("nira.gateway.files")
 
 _MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+_UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+_STORAGE_ERROR_TYPES: tuple[type[BaseException], ...] = tuple(
+    exc_type
+    for exc_type in (
+        MinioException,
+        Urllib3HTTPError,
+        ConnectionError,
+        TimeoutError,
+        OSError,
+    )
+    if exc_type is not None
+)
 
 
 class FileRecordResponse(BaseModel):
@@ -241,12 +267,17 @@ async def upload_file(
     if summary and summary.strip():
         extra_meta["summary"] = summary.strip()
 
-    data = await file.read()
-    if len(data) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Uploaded file exceeds maximum allowed size",
-        )
+    chunks: list[bytes] = []
+    total_bytes = 0
+    while chunk := await file.read(_UPLOAD_CHUNK_SIZE):
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Uploaded file exceeds maximum allowed size",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
 
     try:
         record = await artifacts.upload_file(
@@ -264,6 +295,12 @@ async def upload_file(
         )
     except ModelNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except _STORAGE_ERROR_TYPES as exc:
+        logger.warning("Object storage unavailable on upload: %s", exc.__class__.__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Object storage temporarily unavailable",
+        ) from exc
 
     await db.commit()
     await db.refresh(record)
@@ -325,6 +362,21 @@ async def download_file(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File content missing in object store",
+        ) from exc
+    except _STORAGE_ERROR_TYPES as exc:
+        if (
+            S3Error is not None
+            and isinstance(exc, S3Error)
+            and getattr(exc, "code", None) == "NoSuchKey"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="File content missing in object store",
+            ) from exc
+        logger.warning("Object storage unavailable on download: %s", exc.__class__.__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Object storage temporarily unavailable",
         ) from exc
 
     safe_name = sanitize_filename(row.original_filename)

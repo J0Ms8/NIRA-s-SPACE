@@ -6,10 +6,23 @@
 #      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile migrate run --rm db-migrate
 #   2. Start stateful services + backend + frontend (+ vLLM GPU workers):
 #      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile gpu up -d --build
-#   3. Note: Set EDGE_BIND_IP=127.0.0.1 behind Nginx/Caddy/Traefik TLS reverse proxy.
+#   3. Optional hybrid profiles:
+#      --profile tei           (TEI Qwen3-Embedding + Reranker on GPU 1)
+#      --profile media-workers (Async Redis media worker + Diffusers / Wan2.2 stubs on GPU 1)
+#      --profile audio-workers (Qwen3-ASR + Qwen3-TTS stubs on GPU 1)
+#      --profile edge-tls      (Caddy reverse proxy TLS edge on ports 80/443)
+#   4. Note on prod-h200-bf16-sequential:
+#      NEVER enable --profile gpu (prime + specialists simultaneously) in BF16 sequential mode;
+#      start only --profile prime OR --profile specialists per GPU budget.
 # ==============================================================================
 
 name: nira-space-prod
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
 
 networks:
   nira-internal:
@@ -24,12 +37,16 @@ volumes:
   nira_prod_minio_data:
   nira_prod_hf_cache:
   nira_prod_laya_cache:
+  nira_prod_caddy_data:
+  nira_prod_caddy_config:
 
 services:
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:0.8.0-pg16
     container_name: nira-prod-postgres
     restart: unless-stopped
+    mem_limit: 4g
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
       POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
@@ -45,9 +62,11 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     container_name: nira-prod-redis
     restart: unless-stopped
+    mem_limit: 2g
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"]
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
@@ -62,9 +81,12 @@ services:
       retries: 10
 
   minio:
-    image: cgr.dev/chainguard/minio:latest
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
     container_name: nira-prod-minio
     restart: unless-stopped
+    mem_limit: 4g
+    logging: *default-logging
+    # Plain HTTP inside isolated nira-internal bridge; keep MINIO_SECURE=false unless --certs-dir is mounted.
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER must be set}
@@ -74,16 +96,18 @@ services:
     networks:
       - nira-internal
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || mc ready local || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
 
   vllm-prime:
-    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-vllm-prime
     profiles: ["gpu", "prime", "all"]
     restart: unless-stopped
+    mem_limit: 64g
+    logging: *default-logging
     ipc: host
     ulimits:
       memlock: -1
@@ -98,6 +122,7 @@ services:
     environment:
       HF_TOKEN: ${HF_TOKEN:-}
       HF_HOME: /root/.cache/huggingface
+      # Read natively by vLLM OpenAI server without exposing secret in process cmdline.
       VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
       NCCL_DEBUG: WARN
     command:
@@ -114,8 +139,6 @@ services:
       - --max-num-seqs
       - ${VLLM_PRIME_MAX_NUM_SEQS:-16}
       - --enable-prefix-caching
-      - --api-key
-      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
       - --host
       - 0.0.0.0
       - --port
@@ -132,10 +155,12 @@ services:
       retries: 15
 
   vllm-code:
-    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-vllm-code
     profiles: ["gpu", "specialists", "all"]
     restart: unless-stopped
+    mem_limit: 32g
+    logging: *default-logging
     ipc: host
     ulimits:
       memlock: -1
@@ -165,8 +190,6 @@ services:
       - --max-num-seqs
       - ${VLLM_CODE_MAX_NUM_SEQS:-12}
       - --enable-prefix-caching
-      - --api-key
-      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
       - --host
       - 0.0.0.0
       - --port
@@ -183,10 +206,12 @@ services:
       retries: 12
 
   vllm-vision:
-    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.8.4}
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-vllm-vision
     profiles: ["gpu", "specialists", "all"]
     restart: unless-stopped
+    mem_limit: 32g
+    logging: *default-logging
     ipc: host
     ulimits:
       memlock: -1
@@ -216,8 +241,6 @@ services:
       - --max-num-seqs
       - ${VLLM_VISION_MAX_NUM_SEQS:-8}
       - --enable-prefix-caching
-      - --api-key
-      - ${VLLM_API_KEY:?VLLM_API_KEY must be set}
       - --host
       - 0.0.0.0
       - --port
@@ -233,6 +256,239 @@ services:
       start_period: 240s
       retries: 12
 
+  # --- Optional Hybrid Profile: TEI Embeddings & Reranker (GPU 1) ---
+  tei-embed:
+    image: ghcr.io/huggingface/text-embeddings-inference:${TEI_IMAGE_TAG:-1.7.2}
+    container_name: nira-tei-embed
+    profiles: ["tei", "all"]
+    restart: unless-stopped
+    mem_limit: 8g
+    logging: *default-logging
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HUGGING_FACE_HUB_TOKEN: ${HF_TOKEN:-}
+    command:
+      - --model-id
+      - ${TEI_EMBED_MODEL:-Qwen/Qwen3-Embedding-0.6B}
+      - --port
+      - "8080"
+    volumes:
+      - nira_prod_hf_cache:/data
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  rerank-worker:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
+    container_name: nira-rerank-worker
+    profiles: ["tei", "all"]
+    restart: unless-stopped
+    mem_limit: 16g
+    logging: *default-logging
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+    command:
+      - --model
+      - ${RERANK_MODEL:-Qwen/Qwen3-Reranker-8B}
+      - --gpu-memory-utilization
+      - ${RERANK_GPU_UTIL:-0.16}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8081"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 180s
+      retries: 10
+
+  # --- Optional Hybrid Profile: Async Media Queue Worker & GPU 1 Runtime Stubs ---
+  media-worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_DECISION_EXTRA: "false"
+    container_name: nira-prod-media-worker
+    profiles: ["media-workers", "all"]
+    restart: unless-stopped
+    mem_limit: 4g
+    logging: *default-logging
+    env_file:
+      - path: ../.env.production
+        required: false
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+      DIFFUSERS_ENDPOINT: ${DIFFUSERS_ENDPOINT:-http://diffusers-worker:8090}
+      WAN_ENDPOINT: ${WAN_ENDPOINT:-http://wan-worker:8091}
+      ASR_ENDPOINT: ${ASR_ENDPOINT:-http://asr-worker:8092}
+      TTS_ENDPOINT: ${TTS_ENDPOINT:-http://tts-worker:8093}
+      MEDIA_TIMEOUT_SECONDS: ${MEDIA_TIMEOUT_SECONDS:-300.0}
+    command: ["python", "-m", "app.core.tasks.worker"]
+    volumes:
+      - ../config/models:/app/catalog:ro
+    networks:
+      - nira-internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  diffusers-worker:
+    image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+    container_name: nira-diffusers-worker
+    profiles: ["media-workers"]
+    restart: unless-stopped
+    mem_limit: 48g
+    logging: *default-logging
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      DIFFUSERS_MODEL: ${DIFFUSERS_MODEL:-Qwen/Qwen-Image-2512}
+      PORT: "8090"
+    # Stub command: replace with dedicated Diffusers HTTP runner image/entrypoint before enabling in prod.
+    command: ["python3", "-c", "import time; print('Diffusers worker stub ready on :8090'); time.sleep(86400)"]
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+
+  wan-worker:
+    image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+    container_name: nira-wan-worker
+    profiles: ["media-workers", "video-exclusive"]
+    restart: unless-stopped
+    mem_limit: 64g
+    logging: *default-logging
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      WAN_MODEL: ${WAN_MODEL:-Wan-AI/Wan2.2-TI2V-5B}
+      PORT: "8091"
+    # Stub command: Wan2.2-T2V-A14B / I2V-A14B require exclusive GPU 1 lease via Redis lock.
+    command: ["python3", "-c", "import time; print('Wan2.2 worker stub ready on :8091'); time.sleep(86400)"]
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+
+  # --- Optional Hybrid Profile: Audio ASR & TTS Workers (GPU 1) ---
+  asr-worker:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
+    container_name: nira-asr-worker
+    profiles: ["audio-workers"]
+    restart: unless-stopped
+    mem_limit: 16g
+    logging: *default-logging
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+    command:
+      - --model
+      - ${ASR_MODEL:-Qwen/Qwen3-ASR-1.7B}
+      - --gpu-memory-utilization
+      - ${ASR_GPU_UTIL:-0.08}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8092"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8092/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 180s
+      retries: 10
+
+  tts-worker:
+    image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+    container_name: nira-tts-worker
+    profiles: ["audio-workers"]
+    restart: unless-stopped
+    mem_limit: 16g
+    logging: *default-logging
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      TTS_MODEL: ${TTS_MODEL:-Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice}
+      PORT: "8093"
+    # Stub command: replace with Qwen3-TTS runner image/entrypoint before enabling in prod.
+    command: ["python3", "-c", "import time; print('Qwen3-TTS worker stub ready on :8093'); time.sleep(86400)"]
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      - nira-internal
+
   db-migrate:
     build:
       context: ../backend
@@ -242,6 +498,8 @@ services:
     container_name: nira-prod-db-migrate
     profiles: ["migrate"]
     restart: "no"
+    mem_limit: 1g
+    logging: *default-logging
     env_file:
       - path: ../.env.production
         required: false
@@ -263,6 +521,8 @@ services:
         INSTALL_DECISION_EXTRA: ${INSTALL_DECISION_EXTRA:-true}
     container_name: nira-prod-backend
     restart: unless-stopped
+    mem_limit: 8g
+    logging: *default-logging
     env_file:
       - path: ../.env.production
         required: false
@@ -273,15 +533,34 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER must be set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB must be set}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
       PROD_MODEL_PROFILE: ${PROD_MODEL_PROFILE:-prod-h200-dual}
       VLLM_ENABLED: "true"
       VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
       VLLM_PRIME_ENDPOINT: ${VLLM_PRIME_ENDPOINT:-http://vllm-prime:8000/v1}
       VLLM_CODE_ENDPOINT: ${VLLM_CODE_ENDPOINT:-http://vllm-code:8001/v1}
       VLLM_VISION_ENDPOINT: ${VLLM_VISION_ENDPOINT:-http://vllm-vision:8002/v1}
+      TEI_ENDPOINT: ${TEI_ENDPOINT:-}
+      RERANK_ENDPOINT: ${RERANK_ENDPOINT:-}
+      DIFFUSERS_ENDPOINT: ${DIFFUSERS_ENDPOINT:-}
+      WAN_ENDPOINT: ${WAN_ENDPOINT:-}
+      ASR_ENDPOINT: ${ASR_ENDPOINT:-}
+      TTS_ENDPOINT: ${TTS_ENDPOINT:-}
+      MEDIA_TIMEOUT_SECONDS: ${MEDIA_TIMEOUT_SECONDS:-300.0}
       HF_HOME: /home/nira/.cache/huggingface
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     volumes:
       - nira_prod_laya_cache:/home/nira/.cache/huggingface
+      - ../config/models:/app/catalog:ro
     ports:
       - "${EDGE_BIND_IP:-127.0.0.1}:${API_PORT:-8000}:8000"
     networks:
@@ -306,11 +585,14 @@ services:
       context: ../frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-}
     container_name: nira-prod-frontend
     restart: unless-stopped
+    mem_limit: 1g
+    logging: *default-logging
     environment:
-      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL must be set}
+      NIRA_PUBLIC_API_URL: ${NIRA_PUBLIC_API_URL:-}
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-}
     ports:
       - "${EDGE_BIND_IP:-127.0.0.1}:${FRONTEND_PORT:-3000}:3000"
     networks:
@@ -324,3 +606,34 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 5
+
+  # --- Optional Reverse Proxy TLS Edge (SE-09) ---
+  caddy-proxy:
+    image: caddy:2.9.1-alpine
+    container_name: nira-prod-caddy
+    profiles: ["edge-tls"]
+    restart: unless-stopped
+    mem_limit: 512m
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+    # Routes domain root to frontend:3000; mount a custom Caddyfile at /etc/caddy/Caddyfile
+    # to split /api/* -> backend:8000 and /* -> frontend:3000 under same-origin TLS.
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - ${NIRA_DOMAIN:-nira.internal.example.com}
+      - --to
+      - frontend:3000
+    volumes:
+      - nira_prod_caddy_data:/data
+      - nira_prod_caddy_config:/config
+    networks:
+      - nira-edge
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy

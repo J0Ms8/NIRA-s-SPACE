@@ -2,7 +2,12 @@ from collections.abc import Callable
 
 from app.inference.base import InferenceAdapter
 from app.inference.errors import InferenceError
+from app.inference.media.audio_adapter import QwenASRAdapter, QwenTTSAdapter
+from app.inference.media.diffusers_adapter import DiffusersAdapter
+from app.inference.media.wan_adapter import WanVideoAdapter
 from app.inference.ollama_adapter import OllamaAdapter
+from app.inference.rerank_adapter import RerankAdapter
+from app.inference.tei_adapter import TEIAdapter
 from app.inference.vllm_adapter import VLLMAdapter
 
 AdapterFactoryFn = Callable[[str], InferenceAdapter]
@@ -16,15 +21,41 @@ class AdapterManager:
         *,
         vllm_api_key: str | None = None,
         vllm_timeout_seconds: float = 120.0,
+        media_timeout_seconds: float = 300.0,
     ) -> None:
         self._vllm_api_key = vllm_api_key
         self._vllm_timeout_seconds = vllm_timeout_seconds
+        self._media_timeout_seconds = media_timeout_seconds
         self._factories: dict[str, AdapterFactoryFn] = {
             "ollama": lambda endpoint: OllamaAdapter(endpoint=endpoint),
             "vllm": lambda endpoint: VLLMAdapter(
                 endpoint=endpoint,
                 api_key=self._vllm_api_key,
                 default_timeout=self._vllm_timeout_seconds,
+            ),
+            "tei": lambda endpoint: TEIAdapter(
+                endpoint=endpoint,
+                expected_dimensions=1024,
+            ),
+            "sentence-transformers": lambda endpoint: RerankAdapter(
+                endpoint=endpoint,
+            ),
+            "diffusers": lambda endpoint: DiffusersAdapter(
+                endpoint=endpoint,
+                default_timeout=self._media_timeout_seconds,
+            ),
+            "wan2.2-pytorch": lambda endpoint: WanVideoAdapter(
+                endpoint=endpoint,
+                default_timeout=self._media_timeout_seconds,
+            ),
+            "qwen-asr": lambda endpoint: QwenASRAdapter(
+                endpoint=endpoint,
+                api_key=self._vllm_api_key,
+                default_timeout=self._media_timeout_seconds,
+            ),
+            "qwen-tts": lambda endpoint: QwenTTSAdapter(
+                endpoint=endpoint,
+                default_timeout=self._media_timeout_seconds,
             ),
         }
         self._instances: dict[tuple[str, str], InferenceAdapter] = {}

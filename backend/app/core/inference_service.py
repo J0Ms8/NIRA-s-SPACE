@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.context.artifacts import ArtifactManager
 from app.core.context.conversations import MessageService
-from app.core.context.manager import ContextManagerService
+from app.core.context.manager import DEFAULT_MAX_IMAGE_BYTES, ContextManagerService
 from app.core.context.schemas import ContextPackage
 from app.core.metering.schemas import (
     CorrelationContext,
@@ -23,7 +23,7 @@ from app.core.metering.service import (
     resolve_engine_id,
     resolve_operation_type,
 )
-from app.core.registry.service import ModelRegistryService
+from app.core.registry.service import ModelRegistryService, is_model_governance_routable
 from app.core.router.classifier import extract_latest_user_message
 from app.core.router.schemas import RoutingDecision
 from app.core.router.service import NiraRouterService
@@ -40,6 +40,8 @@ from app.inference.schemas import (
     GenerationRequest,
     GenerationResponse,
     StreamChunk,
+    count_images_in_messages,
+    extract_text_from_content,
 )
 from app.observability.audit import write_audit_log
 from app.observability.logging import request_id_ctx
@@ -81,14 +83,52 @@ def _flatten_message_text(messages: list[ChatMessage]) -> str:
     last_user = next((m for m in reversed(messages) if m.role == "user"), None)
     if not last_user:
         return ""
-    if isinstance(last_user.content, str):
-        return last_user.content
-    parts = [
-        b["text"]
-        for b in last_user.content
-        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
-    ]
-    return "\n".join(parts)
+    return extract_text_from_content(last_user.content)
+
+
+def _validate_multimodal_messages(
+    messages: list[ChatMessage],
+    *,
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> None:
+    for msg in messages:
+        if not isinstance(msg.content, list):
+            continue
+        for block in msg.content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "image_url":
+                raw_img = block.get("image_url")
+                url = raw_img.get("url", "") if isinstance(raw_img, dict) else raw_img
+                if not isinstance(url, str) or not url.strip():
+                    raise InvalidInferenceRequestError("image_url block requires a non-empty url")
+                clean_url = url.strip()
+                if clean_url.startswith("data:"):
+                    if "," not in clean_url:
+                        raise InvalidInferenceRequestError("Malformed data URI in image_url block")
+                    b64_part = clean_url.split(",", 1)[1].strip()
+                    if not b64_part:
+                        raise InvalidInferenceRequestError(
+                            "Empty base64 payload in image_url block"
+                        )
+                    approx_bytes = (len(b64_part) * 3) // 4
+                    if approx_bytes > max_image_bytes:
+                        raise InvalidInferenceRequestError(
+                            f"Inline image exceeds maximum allowed size ({max_image_bytes} bytes)"
+                        )
+            elif btype == "image_base64":
+                b64_data = block.get("data") or block.get("image")
+                if not isinstance(b64_data, str) or not b64_data.strip():
+                    raise InvalidInferenceRequestError("image_base64 block requires non-empty data")
+                clean_b64 = b64_data.strip()
+                if clean_b64.startswith("data:") and "," in clean_b64:
+                    clean_b64 = clean_b64.split(",", 1)[1].strip()
+                approx_bytes = (len(clean_b64) * 3) // 4
+                if approx_bytes > max_image_bytes:
+                    raise InvalidInferenceRequestError(
+                        f"Inline image exceeds maximum allowed size ({max_image_bytes} bytes)"
+                    )
 
 
 class CoreInferenceService:
@@ -114,6 +154,23 @@ class CoreInferenceService:
         self.message_service = message_service or MessageService()
         self.artifact_manager = artifact_manager
 
+    async def _should_attach_history_images(
+        self,
+        db: AsyncSession,
+        *,
+        requested_model: str,
+        conversation_id: uuid.UUID | None,
+    ) -> bool:
+        if conversation_id is None or requested_model.strip().lower() == "nira-auto":
+            return False
+        try:
+            row = await self.registry.get_model(db, requested_model)
+        except ModelNotFoundError:
+            return False
+        caps = {str(c).strip().lower() for c in (row.capabilities or []) if c}
+        mods = {str(m).strip().lower() for m in ((row.modalities or {}).get("input") or []) if m}
+        return ("vision" in caps or "ocr" in caps) and ("image" in mods)
+
     async def _build_context_package(
         self,
         db: AsyncSession,
@@ -124,6 +181,7 @@ class CoreInferenceService:
         artifact_ids: list[uuid.UUID] | None,
         use_server_context: bool,
         max_context_tokens: int = 4096,
+        attach_persisted_history_images: bool = False,
     ) -> ContextPackage | None:
         if self.context_manager is not None:
             if conversation_id is not None or artifact_ids:
@@ -135,6 +193,7 @@ class CoreInferenceService:
                     explicit_artifact_ids=artifact_ids,
                     max_context_tokens=max_context_tokens,
                     use_server_context=use_server_context,
+                    attach_persisted_history_images=attach_persisted_history_images,
                 )
             return None
         if self.artifact_manager is not None and artifact_ids:
@@ -335,6 +394,7 @@ class CoreInferenceService:
         engine_id: str,
         exc: Exception,
         ip_address: str | None,
+        images_processed_count: int = 0,
     ) -> None:
         async def _write(target_db: AsyncSession) -> None:
             await self._record_execution_audit(
@@ -378,6 +438,10 @@ class CoreInferenceService:
                     operation_type=operation_type,
                     status="failed",
                     measurement_quality="unavailable",
+                    media_usage=MediaAndToolUsage(
+                        images_processed_count=images_processed_count,
+                        source="unavailable",
+                    ),
                     error_type=type(exc).__name__,
                     error_detail=str(exc)[:500],
                 )
@@ -431,6 +495,11 @@ class CoreInferenceService:
         req_id = request_id_ctx.get() or f"internal-{exec_id.hex[:12]}"
         explicit_artifacts = list(dict.fromkeys(artifact_ids or []))
 
+        attach_history_imgs = await self._should_attach_history_images(
+            db,
+            requested_model=requested_model,
+            conversation_id=conversation_id,
+        )
         context_package = await self._build_context_package(
             db,
             actor=actor,
@@ -438,10 +507,13 @@ class CoreInferenceService:
             messages=messages,
             artifact_ids=explicit_artifacts,
             use_server_context=use_server_context,
+            attach_persisted_history_images=attach_history_imgs,
         )
         effective_messages = (
             context_package.assembled_messages if context_package is not None else messages
         )
+        _validate_multimodal_messages(effective_messages)
+        images_count = count_images_in_messages(effective_messages)
         context_meta = context_package.context_meta if context_package is not None else None
 
         model_row, gen_req, routing_decision = await self.prepare_execution(
@@ -469,7 +541,17 @@ class CoreInferenceService:
             max_tokens=max_tokens,
             routing_decision=routing_decision,
         )
+        if not is_model_governance_routable(model_row):
+            raise RuntimeUnavailableError(
+                f"Model '{model_row.id}' failed governance routability verification"
+            )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
+        if images_count > 0 and not adapter.get_capabilities().supports_vision:
+            raise CapabilityMismatchError(
+                f"Runtime '{model_row.runtime}' does not support vision image inputs",
+                missing_capabilities=["vision"],
+                missing_modalities=["image"],
+            )
         engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
         _, inferred_mods = infer_requirements(
             messages=effective_messages,
@@ -480,7 +562,7 @@ class CoreInferenceService:
         op_type = resolve_operation_type(
             model_row.runtime,
             model_row.modalities,
-            has_images="image" in inferred_mods,
+            has_images=("image" in inferred_mods) or (images_count > 0),
         )
         try:
             result = await adapter.chat(gen_req)
@@ -499,6 +581,7 @@ class CoreInferenceService:
                 engine_id=engine_id,
                 exc=exc,
                 ip_address=ip_address,
+                images_processed_count=images_count,
             )
             raise
 
@@ -569,6 +652,7 @@ class CoreInferenceService:
                     source=result.metrics.usage.source,
                 ),
                 media_usage=MediaAndToolUsage(
+                    images_processed_count=images_count,
                     chars_generated=len(result.content),
                     source=result.metrics.measurement_quality,
                 ),
@@ -612,6 +696,7 @@ class CoreInferenceService:
         operation_type: str,
         engine_id: str,
         context_meta: dict[str, Any] | None = None,
+        images_processed_count: int = 0,
     ) -> tuple[uuid.UUID | None, str | None]:
         usage_dict = metrics.usage.model_dump() if metrics else None
         latency_ms = metrics.total_latency_ms.value if metrics else None
@@ -684,6 +769,7 @@ class CoreInferenceService:
                         source=metrics.usage.source,
                     )
                     media_detail = MediaAndToolUsage(
+                        images_processed_count=images_processed_count,
                         chars_generated=len(assistant_content),
                         source=meas_quality,
                     )
@@ -691,6 +777,7 @@ class CoreInferenceService:
                     meas_quality = "estimated"
                     tok_detail = TokenUsageDetail(source="unavailable")
                     media_detail = MediaAndToolUsage(
+                        images_processed_count=images_processed_count,
                         chars_generated=len(assistant_content),
                         source="estimated",
                     )
@@ -698,6 +785,7 @@ class CoreInferenceService:
                     meas_quality = "unavailable"
                     tok_detail = TokenUsageDetail(source="unavailable")
                     media_detail = MediaAndToolUsage(
+                        images_processed_count=images_processed_count,
                         chars_generated=0,
                         source="unavailable",
                     )
@@ -791,6 +879,11 @@ class CoreInferenceService:
         exec_id = execution_id or uuid.uuid4()
         explicit_artifacts = list(dict.fromkeys(artifact_ids or []))
 
+        attach_history_imgs = await self._should_attach_history_images(
+            db,
+            requested_model=requested_model,
+            conversation_id=conversation_id,
+        )
         context_package = await self._build_context_package(
             db,
             actor=actor,
@@ -798,10 +891,13 @@ class CoreInferenceService:
             messages=messages,
             artifact_ids=explicit_artifacts,
             use_server_context=use_server_context,
+            attach_persisted_history_images=attach_history_imgs,
         )
         effective_messages = (
             context_package.assembled_messages if context_package is not None else messages
         )
+        _validate_multimodal_messages(effective_messages)
+        images_count = count_images_in_messages(effective_messages)
         context_meta = context_package.context_meta if context_package is not None else None
 
         model_row, gen_req, routing_decision = await self.prepare_execution(
@@ -829,7 +925,17 @@ class CoreInferenceService:
             max_tokens=max_tokens,
             routing_decision=routing_decision,
         )
+        if not is_model_governance_routable(model_row):
+            raise RuntimeUnavailableError(
+                f"Model '{model_row.id}' failed governance routability verification"
+            )
         adapter = self.adapter_manager.get_adapter(model_row.runtime, model_row.endpoint)
+        if images_count > 0 and not adapter.get_capabilities().supports_vision:
+            raise CapabilityMismatchError(
+                f"Runtime '{model_row.runtime}' does not support vision image inputs",
+                missing_capabilities=["vision"],
+                missing_modalities=["image"],
+            )
         engine_id = resolve_engine_id(model_row.runtime, model_row.modalities)
         _, inferred_mods = infer_requirements(
             messages=effective_messages,
@@ -840,7 +946,7 @@ class CoreInferenceService:
         op_type = resolve_operation_type(
             model_row.runtime,
             model_row.modalities,
-            has_images="image" in inferred_mods,
+            has_images=("image" in inferred_mods) or (images_count > 0),
         )
         upstream = adapter.chat_stream(gen_req)
         captured_request_id = request_id_ctx.get() or f"internal-{exec_id.hex[:12]}"
@@ -888,6 +994,7 @@ class CoreInferenceService:
                             operation_type=op_type,
                             engine_id=engine_id,
                             context_meta=context_meta,
+                            images_processed_count=images_count,
                         )
                         finalized = True
                         chunk.execution_id = exec_id
@@ -948,6 +1055,7 @@ class CoreInferenceService:
                             operation_type=op_type,
                             engine_id=engine_id,
                             context_meta=context_meta,
+                            images_processed_count=images_count,
                         )
 
         return model_row, _observed_stream(), routing_decision

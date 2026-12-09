@@ -1,8 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.registry.schemas import (
+    ModelDiscoverRequest,
+    ModelDiscoveryResponse,
     ModelPublicResponse,
     ModelRegisterRequest,
     ModelsHealthResponse,
@@ -54,6 +56,38 @@ async def models_health(
 ) -> ModelsHealthResponse:
     _ = actor
     return await registry.check_health(db)
+
+
+@router.post("/discover", response_model=ModelDiscoveryResponse)
+async def discover_models(
+    request: Request,
+    include_vllm: bool = Query(default=False),
+    payload: ModelDiscoverRequest | None = Body(default=None),
+    admin: AuthActor = Depends(require_admin),
+    _scopes: AuthActor = Depends(require_scopes("models:write")),
+    _rl: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+    registry: ModelRegistryService = Depends(_get_registry),
+) -> ModelDiscoveryResponse:
+    effective_include_vllm = include_vllm or (payload.include_vllm if payload else False)
+    result = await registry.discover_from_runtimes(db, include_vllm=effective_include_vllm)
+    await write_audit_log(
+        db,
+        action="models.discover",
+        resource_type="model",
+        resource_id=None,
+        status="success" if result.runtime_reachable else "degraded",
+        user_id=admin.user_id,
+        ip_address=request.client.host if request.client else None,
+        details={
+            "include_vllm": effective_include_vllm,
+            "runtime_reachable": result.runtime_reachable,
+            "discovered_count": result.discovered_count,
+            "registered_new_count": result.registered_new_count,
+            "already_registered_count": result.already_registered_count,
+        },
+    )
+    return result
 
 
 @router.get("/{model_id}", response_model=ModelPublicResponse)

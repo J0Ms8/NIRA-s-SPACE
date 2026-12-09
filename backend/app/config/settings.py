@@ -15,6 +15,7 @@ _INSECURE_MARKERS = (
     "dev-only",
     "replace_with",
     "changeme",
+    "change_me",
     "insecure",
     "example",
     "nira_dev_",
@@ -64,6 +65,7 @@ class Settings(BaseSettings):
     api_host: str = "127.0.0.1"
     api_port: int = 8000
     allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    trusted_proxy_cidrs: str = "127.0.0.1/32,::1/128"
     jwt_secret_key: str = DEV_JWT_DEFAULT
     jwt_algorithm: str = "HS256"
     jwt_access_token_expire_minutes: int = 60
@@ -100,6 +102,13 @@ class Settings(BaseSettings):
     vllm_code_endpoint: str = ""
     vllm_vision_endpoint: str = ""
     vllm_timeout_seconds: float = 120.0
+    tei_endpoint: str = ""
+    rerank_endpoint: str = ""
+    diffusers_endpoint: str = ""
+    wan_endpoint: str = ""
+    asr_endpoint: str = ""
+    tts_endpoint: str = ""
+    media_timeout_seconds: float = 300.0
 
     # Decision Engine (Laya — CPU-first, non-generative structured decisions)
     laya_enabled: bool = True
@@ -126,6 +135,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+
+    @property
+    def trusted_proxy_networks(self) -> list[str]:
+        return [c.strip() for c in self.trusted_proxy_cidrs.split(",") if c.strip()]
 
     @property
     def active_model_profile(self) -> str:
@@ -195,6 +208,11 @@ class Settings(BaseSettings):
 
         if not self.cors_origins or "*" in self.cors_origins:
             errors.append("ALLOWED_ORIGINS must list explicit origins without '*'")
+        elif any(
+            "localhost" in o.lower() or "127.0.0.1" in o.lower()
+            for o in self.cors_origins
+        ):
+            errors.append("ALLOWED_ORIGINS must not contain localhost/127.0.0.1 in production")
 
         if self.vllm_enabled:
             if (

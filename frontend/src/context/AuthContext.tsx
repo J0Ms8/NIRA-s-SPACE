@@ -11,9 +11,12 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  ACCESS_TOKEN_KEY,
+  ApiError,
   clearStoredTokens,
   getStoredTokens,
   niraApi,
+  REFRESH_TOKEN_KEY,
   refreshAuthSingleFlight,
   setStoredTokens,
   subscribeAuthEvents,
@@ -68,11 +71,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setAccessToken(latest.accessToken);
       setRefreshToken(latest.refreshToken);
       setUser(profile);
-    } catch {
-      clearStoredTokens();
-      setUser(null);
-      setAccessToken(null);
-      setRefreshToken(null);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearStoredTokens();
+        setUser(null);
+        setAccessToken(null);
+        setRefreshToken(null);
+      } else {
+        // Preserve tokens across transient 5xx/429/network outages (FE-05)
+        const latest = getStoredTokens();
+        setAccessToken(latest.accessToken);
+        setRefreshToken(latest.refreshToken);
+      }
     } finally {
       setLoading(false);
     }
@@ -92,7 +102,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     });
 
-    return unsubscribe;
+    const handleStorage = (event: StorageEvent) => {
+      if (
+        event.key !== null &&
+        event.key !== ACCESS_TOKEN_KEY &&
+        event.key !== REFRESH_TOKEN_KEY
+      ) {
+        return;
+      }
+      const latest = getStoredTokens();
+      if (!latest.accessToken && !latest.refreshToken) {
+        setUser(null);
+        setAccessToken(null);
+        setRefreshToken(null);
+        return;
+      }
+      setAccessToken(latest.accessToken);
+      setRefreshToken(latest.refreshToken);
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => {
+      unsubscribe();
+      window.removeEventListener("storage", handleStorage);
+    };
   }, [hydrate]);
 
   const login = useCallback(async (email: string, password: string) => {
@@ -147,11 +180,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setRefreshToken(tokens.refresh_token);
       setUser(profile);
       return true;
-    } catch {
-      clearStoredTokens();
-      setUser(null);
-      setAccessToken(null);
-      setRefreshToken(null);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        clearStoredTokens();
+        setUser(null);
+        setAccessToken(null);
+        setRefreshToken(null);
+      }
       return false;
     }
   }, []);

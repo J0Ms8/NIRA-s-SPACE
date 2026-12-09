@@ -18,6 +18,9 @@ from app.inference.errors import (
 from app.inference.schemas import (
     AdapterCapabilities,
     ChatMessage,
+    EmbeddingData,
+    EmbeddingRequest,
+    EmbeddingResponse,
     GenerationRequest,
     GenerationResponse,
     InferenceMetrics,
@@ -58,6 +61,13 @@ def _parse_ollama_capabilities(
     )
 
 
+def _extract_ollama_b64_image(raw_value: str) -> str:
+    val = raw_value.strip()
+    if "," in val and val.startswith("data:"):
+        return val.split(",", 1)[1]
+    return val
+
+
 def _format_ollama_messages(messages: list[ChatMessage]) -> list[dict[str, Any]]:
     formatted: list[dict[str, Any]] = []
     for msg in messages:
@@ -68,18 +78,20 @@ def _format_ollama_messages(messages: list[ChatMessage]) -> list[dict[str, Any]]
             text_parts: list[str] = []
             images: list[str] = []
             for block in msg.content:
+                if not isinstance(block, dict):
+                    continue
                 btype = block.get("type")
                 if btype == "text" and isinstance(block.get("text"), str):
                     text_parts.append(block["text"])
                 elif btype == "image_url":
-                    url = (block.get("image_url") or {}).get("url", "")
-                    if isinstance(url, str) and url:
-                        if "," in url and url.startswith("data:"):
-                            images.append(url.split(",", 1)[1])
-                        else:
-                            images.append(url)
-                elif btype == "image_base64" and isinstance(block.get("data"), str):
-                    images.append(block["data"])
+                    raw_img = block.get("image_url")
+                    url = raw_img.get("url", "") if isinstance(raw_img, dict) else raw_img
+                    if isinstance(url, str) and url.strip():
+                        images.append(_extract_ollama_b64_image(url))
+                elif btype == "image_base64":
+                    b64_data = block.get("data") or block.get("image")
+                    if isinstance(b64_data, str) and b64_data.strip():
+                        images.append(_extract_ollama_b64_image(b64_data))
             entry["content"] = "\n".join(text_parts)
             if images:
                 entry["images"] = images
@@ -120,6 +132,7 @@ class OllamaAdapter(InferenceAdapter):
             supports_tool_calling=True,
             supports_vision=True,
             supports_embeddings=True,
+            supports_reranking=False,
             supports_continuous_batching=False,
             supports_tensor_parallelism=False,
             supports_kv_cache_metrics=False,
@@ -542,3 +555,93 @@ class OllamaAdapter(InferenceAdapter):
             raise InferenceTimeoutError(f"Ollama chat stream timed out: {exc}") from exc
         except httpx.RequestError as exc:
             raise RuntimeUnavailableError(f"Ollama chat stream unreachable: {exc}") from exc
+
+    async def embed(self, request: EmbeddingRequest) -> EmbeddingResponse:
+        inputs = request.inputs
+        payload: dict[str, Any] = {
+            "model": request.model,
+            "input": request.input if isinstance(request.input, str) else inputs,
+        }
+        if request.dimensions is not None:
+            payload["dimensions"] = request.dimensions
+        if request.extra_options:
+            payload.update(request.extra_options)
+
+        start = time.perf_counter()
+        vectors: list[list[float]] = []
+        usage = TokenUsage(source="unavailable")
+        resolved_model = request.model
+
+        try:
+            resp = await self._client.post(
+                "/api/embed", json=payload, timeout=request.timeout_seconds
+            )
+            if resp.status_code == 404 and "model" not in resp.text.lower():
+                # Legacy Ollama (<0.3) fallback: /api/embeddings accepts one prompt per call
+                total_prompt_tokens = 0
+                saw_usage = False
+                for text_item in inputs:
+                    legacy_payload: dict[str, Any] = {
+                        "model": request.model,
+                        "prompt": text_item,
+                    }
+                    if request.extra_options:
+                        legacy_payload["options"] = request.extra_options
+                    leg_resp = await self._client.post(
+                        "/api/embeddings",
+                        json=legacy_payload,
+                        timeout=request.timeout_seconds,
+                    )
+                    if leg_resp.status_code >= 400:
+                        self._raise_for_http_error(leg_resp, model_name=request.model)
+                    leg_data = leg_resp.json()
+                    vec = leg_data.get("embedding")
+                    if not isinstance(vec, list):
+                        raise RuntimeUnavailableError("Ollama /api/embeddings returned no vector")
+                    vectors.append([float(v) for v in vec])
+                    if isinstance(leg_data.get("prompt_eval_count"), int):
+                        total_prompt_tokens += int(leg_data["prompt_eval_count"])
+                        saw_usage = True
+                if saw_usage:
+                    usage = TokenUsage(
+                        prompt_tokens=total_prompt_tokens,
+                        total_tokens=total_prompt_tokens,
+                        source="measured",
+                    )
+            else:
+                if resp.status_code >= 400:
+                    self._raise_for_http_error(resp, model_name=request.model)
+                data = resp.json()
+                resolved_model = data.get("model") or request.model
+                raw_embeddings = data.get("embeddings")
+                if not isinstance(raw_embeddings, list):
+                    single_vec = data.get("embedding")
+                    if isinstance(single_vec, list):
+                        raw_embeddings = [single_vec]
+                    else:
+                        raise RuntimeUnavailableError("Ollama /api/embed returned no embeddings")
+                vectors = [[float(v) for v in vec] for vec in raw_embeddings]
+                prompt_eval = data.get("prompt_eval_count")
+                if isinstance(prompt_eval, int):
+                    usage = TokenUsage(
+                        prompt_tokens=prompt_eval,
+                        total_tokens=prompt_eval,
+                        source="measured",
+                    )
+        except httpx.TimeoutException as exc:
+            raise InferenceTimeoutError(f"Ollama embed timed out: {exc}") from exc
+        except httpx.RequestError as exc:
+            raise RuntimeUnavailableError(f"Ollama embed unreachable: {exc}") from exc
+
+        elapsed = round((time.perf_counter() - start) * 1000, 2)
+        dims = len(vectors[0]) if vectors else request.dimensions
+        return EmbeddingResponse(
+            id=f"ollama-emb-{uuid.uuid4().hex[:12]}",
+            model=resolved_model,
+            runtime=self.runtime,
+            data=[EmbeddingData(index=idx, embedding=vec) for idx, vec in enumerate(vectors)],
+            dimensions=dims,
+            usage=usage,
+            latency_ms=MetricValue[float](value=elapsed, unit="ms", source="measured"),
+            measurement_quality=usage.source,
+        )

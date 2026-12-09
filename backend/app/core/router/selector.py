@@ -205,7 +205,26 @@ class ModelSelector:
             elif not all_models:
                 reason = "No models registered in NIRA Model Registry"
             elif not routable_models:
-                reason = "No enabled models are currently healthy/available in runtime"
+                governance_blocked = any(
+                    (
+                        (m.runtime_available and m.health_status == "healthy")
+                        or (m.enabled and m.health_status == "unknown")
+                    )
+                    and (
+                        m.download_status != "downloaded"
+                        or m.validation_status != "validated"
+                        or m.availability_status != "available"
+                    )
+                    for m in all_models
+                )
+                if governance_blocked:
+                    reason = (
+                        "Registered models are reachable in runtime but blocked by governance "
+                        "lifecycle (catalogued/unvalidated/not_downloaded); run onboarding "
+                        "validation/approval or check /admin/models"
+                    )
+                else:
+                    reason = "No enabled models are currently healthy/available in runtime"
             else:
                 reason = (
                     f"No healthy enabled model satisfies required capabilities={hard_caps} "

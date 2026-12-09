@@ -1,3 +1,5 @@
+import ipaddress
+import logging
 import time
 from collections import defaultdict
 
@@ -7,6 +9,65 @@ from app.config.settings import Settings
 from app.gateway.auth.dependencies import AuthActor, get_current_actor, get_settings_dep
 from app.storage.redis_client import QueueNamespaces, RedisWrapper
 
+logger = logging.getLogger("nira.gateway.rate_limit")
+
+type IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+type IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _parse_trusted_networks(cidrs: list[str]) -> list[IPNetwork]:
+    networks: list[IPNetwork] = []
+    for raw in cidrs:
+        item = (raw or "").strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning("Ignoring invalid trusted proxy CIDR: %s", item)
+    return networks
+
+
+def _is_trusted_proxy(ip: IPAddress, networks: list[IPNetwork]) -> bool:
+    return any(ip in net for net in networks)
+
+
+def resolve_client_ip(request: Request, settings: Settings) -> str:
+    """Resolve client IP, trusting X-Forwarded-For only when peer is a trusted proxy."""
+    peer_host = request.client.host if request.client and request.client.host else ""
+    if not peer_host:
+        return "unknown"
+
+    try:
+        peer_ip = ipaddress.ip_address(peer_host)
+    except ValueError:
+        # Non-IP peer hosts (e.g., Starlette 'testclient') are never trusted proxies.
+        return peer_host
+
+    trusted_nets = _parse_trusted_networks(settings.trusted_proxy_networks)
+    if not trusted_nets or not _is_trusted_proxy(peer_ip, trusted_nets):
+        return str(peer_ip)
+
+    xff_header = request.headers.get("X-Forwarded-For", "")
+    if not xff_header:
+        return str(peer_ip)
+
+    # Walk right-to-left to find the right-most hop not in trusted_proxy_networks.
+    hops = [part.strip() for part in xff_header.split(",") if part.strip()]
+    last_valid_ip: IPAddress | None = None
+    for hop in reversed(hops):
+        try:
+            hop_ip = ipaddress.ip_address(hop)
+        except ValueError:
+            break
+        last_valid_ip = hop_ip
+        if not _is_trusted_proxy(hop_ip, trusted_nets):
+            return str(hop_ip)
+
+    if last_valid_ip is not None:
+        return str(last_valid_ip)
+    return str(peer_ip)
+
 
 class RateLimiter:
     """Per-actor minute-window rate limiter backed by Redis (or in-memory for isolated tests)."""
@@ -14,6 +75,17 @@ class RateLimiter:
     def __init__(self, backend: str = "redis") -> None:
         self.backend = backend
         self._memory_counters: dict[str, int] = defaultdict(int)
+
+    def _prune_stale_buckets(self, current_bucket: int) -> None:
+        suffix = f":{current_bucket}"
+        stale = [k for k in self._memory_counters if not k.endswith(suffix)]
+        for k in stale:
+            self._memory_counters.pop(k, None)
+
+    def _increment_memory(self, key: str, current_bucket: int) -> int:
+        self._prune_stale_buckets(current_bucket)
+        self._memory_counters[key] += 1
+        return self._memory_counters[key]
 
     async def check(
         self,
@@ -27,22 +99,19 @@ class RateLimiter:
         key = QueueNamespaces.rate_limit_key(actor_key, bucket)
 
         if self.backend == "memory" or redis_wrapper is None:
-            # Prune stale buckets lazily
-            stale = [k for k in self._memory_counters if not k.endswith(f":{bucket}")]
-            for k in stale:
-                self._memory_counters.pop(k, None)
-            self._memory_counters[key] += 1
-            count = self._memory_counters[key]
+            count = self._increment_memory(key, bucket)
         else:
             try:
                 count = int(await redis_wrapper.client.incr(key))
                 if count == 1:
                     await redis_wrapper.client.expire(key, 65)
-            except Exception:
-                # Fail open on Redis outage rather than bricking health/dev loops,
-                # while keeping memory fallback isolated.
-                self._memory_counters[key] += 1
-                count = self._memory_counters[key]
+            except Exception as exc:
+                # Fail open on Redis outage with bounded, pruned memory fallback.
+                logger.warning(
+                    "Redis rate limiter unavailable (%s); using pruned in-memory fallback",
+                    exc.__class__.__name__,
+                )
+                count = self._increment_memory(key, bucket)
 
         remaining = max(0, limit_rpm - count)
         allowed = count <= limit_rpm
@@ -100,8 +169,7 @@ async def enforce_auth_rate_limit(
     settings: Settings = Depends(get_settings_dep),
 ) -> None:
     """Rate limit unauthenticated auth endpoints (register/login/refresh/bootstrap) by IP + path."""
-    forwarded = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    client_ip = forwarded or (request.client.host if request.client else "unknown")
+    client_ip = resolve_client_ip(request, settings)
     route_tag = request.url.path.rsplit("/", 1)[-1] or "auth"
     actor_key = f"auth:{route_tag}:{client_ip}"
     await _apply_limit(

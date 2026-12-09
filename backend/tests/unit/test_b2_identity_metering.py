@@ -710,12 +710,12 @@ def test_usage_endpoints_chat_idempotency_and_sse_correlation(tmp_path: Path) ->
                         id=art1,
                         user_id=uuid.UUID(u1["user_id"]),
                         conversation_id=conv_id,
-                        original_filename="art1.png",
-                        mime_type="image/png",
+                        original_filename="art1.txt",
+                        mime_type="text/plain",
                         size_bytes=128,
                         sha256="a" * 64,
                         storage_backend="local",
-                        storage_key=f"users/{u1['user_id']}/conversations/{conv_id}/{art1}/art1.png",
+                        storage_key=f"users/{u1['user_id']}/conversations/{conv_id}/{art1}/art1.txt",
                     )
                 )
                 await db.commit()

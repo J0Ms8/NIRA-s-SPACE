@@ -586,7 +586,7 @@ async def test_usage_mode_invalid_config_unsupported_runtime_and_zero_fallback(
                 db,
                 _req(
                     "unsupported-diffusers",
-                    runtime="diffusers",
+                    runtime="future",
                     model_name="Qwen/Qwen-Image-2512",
                     endpoint="http://diffusers:8010",
                     input_mods=["text"],

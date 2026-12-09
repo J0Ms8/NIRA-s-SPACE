@@ -142,9 +142,11 @@ export interface ModelCapabilities {
 }
 
 export interface GPUAssignment {
-  preferred_gpu: number | null;
+  device_ids: number[];
   tensor_parallel_size: number;
+  nvlink_required: boolean;
   max_vram_gb: number;
+  preferred_gpu?: number | null;
 }
 
 export interface ModelPublicResponse {
@@ -666,4 +668,150 @@ export interface RetentionPolicyUpsertItem {
   description?: string | null;
   artifact_type?: string | null;
   retention_days?: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1 Contracts: Model Discovery, Embeddings & Async Media/Audio Tasks
+// ---------------------------------------------------------------------------
+
+export interface ModelDiscoverRequest {
+  include_vllm?: boolean;
+}
+
+export interface DiscoveredModelItem {
+  model_id: string;
+  name: string;
+  runtime: string;
+  runtime_model_id: string;
+  registration_status: "registered" | "already_registered" | string;
+  enabled: boolean;
+  routable: boolean;
+  status: string;
+  download_status: DownloadStatus | string;
+  validation_status: ValidationStatus | string;
+  availability_status: AvailabilityStatus | string;
+  modalities: ModelModalities;
+  capabilities: string[];
+  context_window?: number | null;
+  quantization?: string;
+}
+
+export interface ModelDiscoveryResponse {
+  runtime_reachable: boolean;
+  discovered_count: number;
+  registered_new_count: number;
+  already_registered_count: number;
+  items: DiscoveredModelItem[];
+  errors: string[];
+}
+
+export interface EmbeddingsRequest {
+  model?: string;
+  input: string | string[];
+  dimensions?: number;
+  idempotency_key?: string | null;
+}
+
+export interface EmbeddingDataItem {
+  object?: string;
+  index: number;
+  embedding: number[];
+}
+
+export interface EmbeddingsResponse {
+  object?: string;
+  model: string;
+  data: EmbeddingDataItem[];
+  execution_id: string;
+  model_id: string;
+  runtime: string;
+  measurement_quality: MetricProvenance | string;
+  usage: {
+    prompt_tokens: number | null;
+    total_tokens: number | null;
+    source?: MetricProvenance | string;
+  };
+}
+
+export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type TaskQueueLane = "media" | string;
+export type AsyncTaskType =
+  | "image_generation"
+  | "video_generation"
+  | "audio_transcription"
+  | "audio_speech"
+  | string;
+
+export interface TaskResponse {
+  task_id: string;
+  execution_id: string | null;
+  request_id: string | null;
+  conversation_id: string | null;
+  model_id: string | null;
+  engine_id: string | null;
+  task_type: AsyncTaskType;
+  queue_lane: TaskQueueLane;
+  status: TaskStatus;
+  progress_pct: number;
+  attempt_count: number;
+  max_retries?: number;
+  timeout_seconds?: number;
+  output_artifact_ids: string[];
+  artifacts: MessageArtifactBadge[];
+  result_payload: Record<string, unknown> | null;
+  error_message: string | null;
+  cancel_requested_at?: string | null;
+  started_at?: string | null;
+  completed_at?: string | null;
+  created_at: string;
+  updated_at?: string | null;
+}
+
+export interface TaskListResponse {
+  items: TaskResponse[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TaskImageCreateRequest {
+  prompt: string;
+  negative_prompt?: string | null;
+  model_id?: string | null;
+  width?: number | null;
+  height?: number | null;
+  steps?: number | null;
+  seed?: number | null;
+  conversation_id?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface TaskVideoCreateRequest {
+  prompt: string;
+  source_file_id?: string | null;
+  model_id?: string | null;
+  duration_sec?: number | null;
+  fps?: number | null;
+  resolution?: string | null;
+  conversation_id?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface TaskAudioTranscribeRequest {
+  file_id: string;
+  model_id?: string | null;
+  language?: string | null;
+  timestamps?: boolean;
+  conversation_id?: string | null;
+  idempotency_key?: string | null;
+}
+
+export interface TaskAudioSpeechRequest {
+  text: string;
+  model_id?: string | null;
+  voice?: string | null;
+  language?: string | null;
+  format?: string | null;
+  conversation_id?: string | null;
+  idempotency_key?: string | null;
 }
