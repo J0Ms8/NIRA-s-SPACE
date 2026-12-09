@@ -109,6 +109,7 @@ class Settings(BaseSettings):
     asr_endpoint: str = ""
     tts_endpoint: str = ""
     media_timeout_seconds: float = 300.0
+    video_modality_enabled: bool = False
 
     # Decision Engine (Laya — CPU-first, non-generative structured decisions)
     laya_enabled: bool = True

@@ -113,6 +113,11 @@ async def create_video_task(
     db: AsyncSession = Depends(get_db),
     service: AsyncTaskService = Depends(_get_task_service),
 ) -> TaskResponse:
+    if not request.app.state.settings.video_modality_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Video modality is deferred in Launch v1",
+        )
     if payload.source_file_id is not None and not actor_has_scope(actor, "files:read"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

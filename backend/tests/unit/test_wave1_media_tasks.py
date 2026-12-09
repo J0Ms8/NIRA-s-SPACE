@@ -156,6 +156,7 @@ async def _init_media_test_env_async(
     wan_handler: Any | None = None,
     asr_handler: Any | None = None,
     tts_handler: Any | None = None,
+    video_modality_enabled: bool = True,
 ) -> dict[str, Any]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     db_file = tmp_path / "wave1_media.db"
@@ -176,6 +177,7 @@ async def _init_media_test_env_async(
         asr_endpoint="http://mock-asr:8092",
         tts_endpoint="http://mock-tts:8093",
         media_timeout_seconds=30.0,
+        video_modality_enabled=video_modality_enabled,
     )
     app = create_app(settings)
     fake_redis = _FakeRedisWrapper()
@@ -418,6 +420,7 @@ def _init_media_test_env(
     wan_handler: Any | None = None,
     asr_handler: Any | None = None,
     tts_handler: Any | None = None,
+    video_modality_enabled: bool = True,
 ) -> dict[str, Any]:
     return asyncio.run(
         _init_media_test_env_async(
@@ -426,6 +429,7 @@ def _init_media_test_env(
             wan_handler=wan_handler,
             asr_handler=asr_handler,
             tts_handler=tts_handler,
+            video_modality_enabled=video_modality_enabled,
         )
     )
 
@@ -990,3 +994,40 @@ async def test_task_cancellation_queued_and_running(tmp_path: Path) -> None:
     await app.state.adapter_manager.close_all()
     await app.state.engine.dispose()
     assert "wan-cancel-99" in remote_cancelled
+
+
+def test_v1_scope_defers_video_tasks_by_default_while_allowing_image_and_audio(
+    tmp_path: Path,
+) -> None:
+    assert Settings(environment="test").video_modality_enabled is False
+
+    env = _init_media_test_env(tmp_path, video_modality_enabled=False)
+    app = env["app"]
+    headers_a = {"Authorization": f"Bearer {env['token_a']}"}
+
+    try:
+        with TestClient(app) as client:
+            vid_resp = client.post(
+                "/api/v1/tasks/media/video",
+                json={"prompt": "defer this video job"},
+                headers=headers_a,
+            )
+            assert vid_resp.status_code == 503
+            assert "deferred in Launch v1" in vid_resp.json()["detail"]
+
+            img_resp = client.post(
+                "/api/v1/tasks/media/image",
+                json={"prompt": "logo NIRA dorada"},
+                headers=headers_a,
+            )
+            assert img_resp.status_code == 202
+
+            tts_resp = client.post(
+                "/api/v1/tasks/audio/speech",
+                json={"text": "Hola desde NIRA SPACE"},
+                headers=headers_a,
+            )
+            assert tts_resp.status_code == 202
+    finally:
+        asyncio.run(app.state.adapter_manager.close_all())
+        asyncio.run(app.state.engine.dispose())

@@ -6,10 +6,12 @@
 #      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile migrate run --rm db-migrate
 #   2. Start stateful services + backend + frontend (+ vLLM GPU workers):
 #      docker compose -f infra/docker-compose.production.yml --env-file .env.production --profile gpu up -d --build
-#   3. Optional hybrid profiles:
+#   3. Launch v1 / Optional hybrid profiles:
+#      --profile v1-launch     (Launch v1 Resident H200: Qwen3.6-FP8 GPU 0 + Image/TEI/Rerank/ASR/TTS GPU 1, zero Wan video)
 #      --profile tei           (TEI Qwen3-Embedding + Reranker on GPU 1)
-#      --profile media-workers (Async Redis media worker + Diffusers / Wan2.2 stubs on GPU 1)
+#      --profile media-workers (Async Redis media worker + Diffusers on GPU 1; Wan video excluded)
 #      --profile audio-workers (Qwen3-ASR + Qwen3-TTS stubs on GPU 1)
+#      --profile video-deferred (Deferred Wan2.2 video stub; NOT enabled in Launch v1)
 #      --profile edge-tls      (Caddy reverse proxy TLS edge on ports 80/443)
 #   4. Note on prod-h200-bf16-sequential:
 #      NEVER enable --profile gpu (prime + specialists simultaneously) in BF16 sequential mode;
@@ -101,6 +103,60 @@ services:
       timeout: 5s
       retries: 10
 
+  vllm-v1-prime:
+    image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
+    container_name: nira-vllm-v1-prime
+    profiles: ["v1-launch"]
+    restart: unless-stopped
+    mem_limit: 64g
+    logging: *default-logging
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+      HF_HOME: /root/.cache/huggingface
+      VLLM_API_KEY: ${VLLM_API_KEY:?VLLM_API_KEY must be set}
+      NCCL_DEBUG: WARN
+    command:
+      - --model
+      - ${VLLM_V1_PRIME_MODEL:-Qwen/Qwen3.6-35B-A3B-FP8}
+      - --tensor-parallel-size
+      - "1"
+      - --quantization
+      - ${VLLM_V1_PRIME_QUANTIZATION:-fp8}
+      - --gpu-memory-utilization
+      - ${VLLM_V1_PRIME_GPU_UTIL:-0.85}
+      - --max-model-len
+      - ${VLLM_V1_PRIME_MAX_MODEL_LEN:-262144}
+      - --max-num-seqs
+      - ${VLLM_V1_PRIME_MAX_NUM_SEQS:-16}
+      - --enable-prefix-caching
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    volumes:
+      - nira_prod_hf_cache:/root/.cache/huggingface
+    networks:
+      nira-internal:
+        aliases:
+          - vllm-prime
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      start_period: 300s
+      retries: 15
+
   vllm-prime:
     image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-vllm-prime
@@ -146,7 +202,9 @@ services:
     volumes:
       - nira_prod_hf_cache:/root/.cache/huggingface
     networks:
-      - nira-internal
+      nira-internal:
+        aliases:
+          - vllm-prime
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health || exit 1"]
       interval: 20s
@@ -197,7 +255,9 @@ services:
     volumes:
       - nira_prod_hf_cache:/root/.cache/huggingface
     networks:
-      - nira-internal
+      nira-internal:
+        aliases:
+          - vllm-prime
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8001/health || exit 1"]
       interval: 20s
@@ -248,7 +308,9 @@ services:
     volumes:
       - nira_prod_hf_cache:/root/.cache/huggingface
     networks:
-      - nira-internal
+      nira-internal:
+        aliases:
+          - vllm-prime
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8002/health || exit 1"]
       interval: 20s
@@ -260,7 +322,7 @@ services:
   tei-embed:
     image: ghcr.io/huggingface/text-embeddings-inference:${TEI_IMAGE_TAG:-1.7.2}
     container_name: nira-tei-embed
-    profiles: ["tei", "all"]
+    profiles: ["tei", "v1-launch", "all"]
     restart: unless-stopped
     mem_limit: 8g
     logging: *default-logging
@@ -293,7 +355,7 @@ services:
   rerank-worker:
     image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-rerank-worker
-    profiles: ["tei", "all"]
+    profiles: ["tei", "v1-launch", "all"]
     restart: unless-stopped
     mem_limit: 16g
     logging: *default-logging
@@ -321,7 +383,9 @@ services:
     volumes:
       - nira_prod_hf_cache:/root/.cache/huggingface
     networks:
-      - nira-internal
+      nira-internal:
+        aliases:
+          - vllm-prime
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8081/health || exit 1"]
       interval: 20s
@@ -337,7 +401,7 @@ services:
       args:
         INSTALL_DECISION_EXTRA: "false"
     container_name: nira-prod-media-worker
-    profiles: ["media-workers", "all"]
+    profiles: ["media-workers", "v1-launch", "all"]
     restart: unless-stopped
     mem_limit: 4g
     logging: *default-logging
@@ -350,8 +414,9 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
       MINIO_SECURE: ${MINIO_SECURE:-false}
+      VIDEO_MODALITY_ENABLED: ${VIDEO_MODALITY_ENABLED:-false}
       DIFFUSERS_ENDPOINT: ${DIFFUSERS_ENDPOINT:-http://diffusers-worker:8090}
-      WAN_ENDPOINT: ${WAN_ENDPOINT:-http://wan-worker:8091}
+      WAN_ENDPOINT: ${WAN_ENDPOINT:-}
       ASR_ENDPOINT: ${ASR_ENDPOINT:-http://asr-worker:8092}
       TTS_ENDPOINT: ${TTS_ENDPOINT:-http://tts-worker:8093}
       MEDIA_TIMEOUT_SECONDS: ${MEDIA_TIMEOUT_SECONDS:-300.0}
@@ -371,7 +436,7 @@ services:
   diffusers-worker:
     image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
     container_name: nira-diffusers-worker
-    profiles: ["media-workers"]
+    profiles: ["media-workers", "v1-launch"]
     restart: unless-stopped
     mem_limit: 48g
     logging: *default-logging
@@ -398,7 +463,7 @@ services:
   wan-worker:
     image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
     container_name: nira-wan-worker
-    profiles: ["media-workers", "video-exclusive"]
+    profiles: ["video-deferred", "video-exclusive"]
     restart: unless-stopped
     mem_limit: 64g
     logging: *default-logging
@@ -426,7 +491,7 @@ services:
   asr-worker:
     image: vllm/vllm-openai:${VLLM_IMAGE_TAG:-v0.19.0}
     container_name: nira-asr-worker
-    profiles: ["audio-workers"]
+    profiles: ["audio-workers", "v1-launch"]
     restart: unless-stopped
     mem_limit: 16g
     logging: *default-logging
@@ -454,7 +519,9 @@ services:
     volumes:
       - nira_prod_hf_cache:/root/.cache/huggingface
     networks:
-      - nira-internal
+      nira-internal:
+        aliases:
+          - vllm-prime
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8092/health || exit 1"]
       interval: 20s
@@ -465,7 +532,7 @@ services:
   tts-worker:
     image: pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
     container_name: nira-tts-worker
-    profiles: ["audio-workers"]
+    profiles: ["audio-workers", "v1-launch"]
     restart: unless-stopped
     mem_limit: 16g
     logging: *default-logging
@@ -543,6 +610,7 @@ services:
       TEI_ENDPOINT: ${TEI_ENDPOINT:-}
       RERANK_ENDPOINT: ${RERANK_ENDPOINT:-}
       DIFFUSERS_ENDPOINT: ${DIFFUSERS_ENDPOINT:-}
+      VIDEO_MODALITY_ENABLED: ${VIDEO_MODALITY_ENABLED:-false}
       WAN_ENDPOINT: ${WAN_ENDPOINT:-}
       ASR_ENDPOINT: ${ASR_ENDPOINT:-}
       TTS_ENDPOINT: ${TTS_ENDPOINT:-}
