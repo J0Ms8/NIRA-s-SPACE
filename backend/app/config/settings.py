@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     # Model profile & local GPU budget
-    dev_model_profile: Literal["dev-minimal", "dev-standard"] = "dev-minimal"
+    dev_model_profile: Literal["dev-minimal", "dev-standard", "dev-rtx5080"] = "dev-minimal"
     prod_model_profile: str = "prod-h200-dual"
     local_gpu_max_vram_gb: float = 8.0
     local_max_concurrent_medium_models: int = 1
@@ -178,6 +178,12 @@ class Settings(BaseSettings):
     def active_models_config_path(self) -> Path:
         if self.environment == "production":
             return Path(self.prod_models_config_path)
+        default_dev = str(BACKEND_ROOT / "config" / "models.development.yaml")
+        if (
+            self.dev_model_profile == "dev-rtx5080"
+            and self.dev_models_config_path == default_dev
+        ):
+            return BACKEND_ROOT / "config" / "models.rtx5080.yaml"
         return Path(self.dev_models_config_path)
 
     @model_validator(mode="after")

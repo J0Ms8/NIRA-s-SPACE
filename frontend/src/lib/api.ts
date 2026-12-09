@@ -13,9 +13,11 @@ import type {
   ConversationUpdateRequest,
   CreateApiKeyRequest,
   DecisionEngineHealth,
+  DiscoveredModelItem,
   EmbeddingsRequest,
   EmbeddingsResponse,
   FileRecord,
+  ModelDiscoverOnboardRequest,
   ModelDiscoverRequest,
   ModelDiscoveryResponse,
   ModelPublicResponse,
@@ -27,6 +29,8 @@ import type {
   RetentionPolicy,
   RetentionPolicyUpsertItem,
   RoutingDecision,
+  RoutingFeedbackCreateRequest,
+  RoutingFeedbackResponse,
   SessionSummary,
   SseChunkPayload,
   SseErrorPayload,
@@ -597,6 +601,16 @@ export const niraApi = {
     apiRequest<ModelDiscoveryResponse>("/api/v1/models/discover", {
       method: "POST",
       body: JSON.stringify(payload ?? {}),
+    }),
+  onboardDiscoveredModel: (payload: ModelDiscoverOnboardRequest) =>
+    apiRequest<DiscoveredModelItem>("/api/v1/models/discover/onboard", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitRoutingFeedback: (payload: RoutingFeedbackCreateRequest) =>
+    apiRequest<RoutingFeedbackResponse>("/api/v1/router/feedback", {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   getModel: (modelId: string) =>
     apiRequest<ModelPublicResponse>(

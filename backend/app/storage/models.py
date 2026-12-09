@@ -535,6 +535,54 @@ class ExecutionMeteringOutbox(Base):
     )
 
 
+class RoutingFeedback(Base):
+    __tablename__ = "routing_feedback"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "idempotency_key",
+            name="uq_routing_feedback_user_idempotency",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("conversations.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    message_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("messages.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    execution_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    engine_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    decision_engine_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    original_request_analysis: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON, default=dict, nullable=False
+    )
+    feedback_category: Mapped[str] = mapped_column(String(64), nullable=False)
+    suggested_correction: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON, default=dict, nullable=False
+    )
+    user_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), default="pending", index=True, nullable=False
+    )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, index=True
+    )
+
+
 Index("ix_audit_logs_created_at", AuditLog.created_at)
 Index("ix_routing_logs_created_at", RoutingLog.created_at)
 Index(

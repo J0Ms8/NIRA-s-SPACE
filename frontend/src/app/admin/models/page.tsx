@@ -6,7 +6,9 @@ import { ApiError, niraApi } from "@/lib/api";
 import { getNonRoutableReasons, getResolvedUsageMode } from "@/lib/model-utils";
 import type {
   AvailabilityStatus,
+  DiscoveredModelItem,
   DownloadStatus,
+  ModelDiscoveryResponse,
   ModelPublicResponse,
   RuntimeHealthSummary,
   UsageMode,
@@ -41,6 +43,9 @@ function AdminModelsContent() {
   const [runtimes, setRuntimes] = useState<RuntimeHealthSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [checkingHealth, setCheckingHealth] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [includeVllmDiscovery, setIncludeVllmDiscovery] = useState(false);
+  const [discoveryResult, setDiscoveryResult] = useState<ModelDiscoveryResponse | null>(null);
   const [busyModelId, setBusyModelId] = useState<string | null>(null);
   const [editingModel, setEditingModel] = useState<ModelPublicResponse | null>(null);
   const [editDownload, setEditDownload] = useState<DownloadStatus>("not_downloaded");
@@ -80,6 +85,51 @@ function AdminModelsContent() {
   useEffect(() => {
     void loadModels(false);
   }, [loadModels]);
+
+  async function handleDiscoverInstalled() {
+    setDiscovering(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await niraApi.discoverModels({
+        include_vllm: includeVllmDiscovery,
+        register_new: false,
+      });
+      setDiscoveryResult(res);
+      setStatusMsg(
+        `Detected ${res.discovered_count} installed model(s) across connected runtimes without auto-enabling routing.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.detail : "Runtime model discovery failed"
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
+  async function handleOnboardDiscovered(item: DiscoveredModelItem) {
+    setBusyModelId(item.runtime_model_id);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const registered = await niraApi.onboardDiscoveredModel({
+        runtime: item.runtime,
+        runtime_model_id: item.runtime_model_id,
+      });
+      setStatusMsg(
+        `Model '${registered.model_id}' incorporated in Model Registry as unvalidated/non-routable. Complete validation and approval before enabling routing.`
+      );
+      await handleDiscoverInstalled();
+      await loadModels(false);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.detail : "Could not incorporate discovered model"
+      );
+    } finally {
+      setBusyModelId(null);
+    }
+  }
 
   async function handleToggleEnabled(model: ModelPublicResponse) {
     setBusyModelId(model.model_id);
@@ -148,7 +198,24 @@ function AdminModelsContent() {
             Catalog governance, lifecycle verification, usage modes, and live runtime health checks.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-300">
+            <input
+              type="checkbox"
+              checked={includeVllmDiscovery}
+              onChange={(e) => setIncludeVllmDiscovery(e.target.checked)}
+              className="rounded border-zinc-700"
+            />
+            Include vLLM
+          </label>
+          <button
+            type="button"
+            onClick={() => void handleDiscoverInstalled()}
+            disabled={loading || discovering}
+            className="rounded-lg border border-[#EAB04D]/50 bg-[#EAB04D]/15 px-3 py-2 text-xs font-semibold text-[#FFD27A] hover:bg-[#EAB04D]/25 disabled:opacity-50"
+          >
+            {discovering ? "Discovering..." : "Discover installed models"}
+          </button>
           <button
             type="button"
             onClick={() => void loadModels(false)}
@@ -208,6 +275,132 @@ function AdminModelsContent() {
               </p>
             </div>
           ))}
+        </div>
+      )}
+
+      {discoveryResult && (
+        <div className="rounded-xl border border-[#EAB04D]/35 bg-[#17191F]/90 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-[#FFD27A]">
+                Runtime Model Discovery
+              </h2>
+              <p className="text-[11px] text-[#A8ADB7]">
+                Last scan:{" "}
+                {discoveryResult.checked_at
+                  ? new Date(discoveryResult.checked_at).toLocaleString()
+                  : "just now"}{" "}
+                · Flow: discovered → registered → validated → approved → enabled → routable
+              </p>
+            </div>
+            <span className="font-mono text-[11px] text-[#F4F5F7]">
+              Detected: {discoveryResult.discovered_count} · Registered:{" "}
+              {discoveryResult.already_registered_count + discoveryResult.registered_new_count}
+            </span>
+          </div>
+
+          {discoveryResult.runtimes && discoveryResult.runtimes.length > 0 && (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {discoveryResult.runtimes.map((rt) => (
+                <div
+                  key={rt.runtime}
+                  className="rounded-lg border border-[#252832] bg-[#08090C]/80 px-3 py-2 text-xs flex items-center justify-between"
+                >
+                  <div>
+                    <span className="font-mono font-semibold uppercase text-[#F4F5F7]">
+                      {rt.runtime}
+                    </span>{" "}
+                    <span className="text-[11px] text-[#A8ADB7]">({rt.detail})</span>
+                  </div>
+                  <span
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      rt.reachable
+                        ? "border-emerald-800/60 bg-emerald-950/60 text-emerald-300"
+                        : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                    }`}
+                  >
+                    {rt.reachable ? "reachable" : "offline/disabled"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {discoveryResult.items.length > 0 && (
+            <div className="overflow-x-auto rounded-lg border border-[#252832]">
+              <table className="min-w-full divide-y divide-[#252832] text-left text-xs">
+                <thead className="bg-[#08090C] text-[10px] uppercase text-[#A8ADB7]">
+                  <tr>
+                    <th className="px-3 py-2">Runtime / External ID</th>
+                    <th className="px-3 py-2">Metadata</th>
+                    <th className="px-3 py-2">Capabilities (Declared / Inferred / Verified)</th>
+                    <th className="px-3 py-2">Lifecycle</th>
+                    <th className="px-3 py-2 text-right">Governance</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#252832]/70">
+                  {discoveryResult.items.map((item) => {
+                    const sizeGb = item.size_bytes
+                      ? `${(item.size_bytes / (1024 ** 3)).toFixed(2)} GB`
+                      : "—";
+                    const canRegister =
+                      item.registration_status === "discovered_unregistered";
+                    return (
+                      <tr key={`${item.runtime}-${item.runtime_model_id}`}>
+                        <td className="px-3 py-2 font-mono text-[#F4F5F7]">
+                          <div>{item.runtime_model_id}</div>
+                          <div className="text-[10px] text-[#A8ADB7]">
+                            {item.runtime} · slug: {item.model_id}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[11px] text-[#A8ADB7]">
+                          <div>{sizeGb}</div>
+                          <div>
+                            {item.family ?? "unknown"} · {item.parameter_size ?? "—"} ·{" "}
+                            {item.quantization ?? "—"}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-[10px] text-[#A8ADB7]">
+                          <div>
+                            <span className="text-[#F4F5F7]">Inferred:</span>{" "}
+                            {item.capability_provenance?.inferred?.join(", ") || "—"}
+                          </div>
+                          <div>
+                            <span className="text-[#FFD27A]">Verified:</span>{" "}
+                            {item.capability_provenance?.verified?.join(", ") || "unvalidated"}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 font-mono text-[10px] text-[#A8ADB7]">
+                          <div>{item.registration_status}</div>
+                          <div>
+                            val={item.validation_status} · routable={String(item.routable)}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 text-right">
+                          {canRegister ? (
+                            <button
+                              type="button"
+                              disabled={busyModelId === item.runtime_model_id}
+                              onClick={() => void handleOnboardDiscovered(item)}
+                              className="rounded border border-[#EAB04D]/50 bg-[#EAB04D]/15 px-2.5 py-1 text-[11px] font-semibold text-[#FFD27A] hover:bg-[#EAB04D]/25 disabled:opacity-50"
+                            >
+                              {busyModelId === item.runtime_model_id
+                                ? "Incorporating..."
+                                : "Register in Governance"}
+                            </button>
+                          ) : (
+                            <span className="font-mono text-[10px] text-emerald-300">
+                              In Registry
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

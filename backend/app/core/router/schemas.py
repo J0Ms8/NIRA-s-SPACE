@@ -105,6 +105,37 @@ class FallbackRecord(BaseModel):
     verified_capabilities: list[str] = Field(default_factory=list)
 
 
+class RequestAnalysisDetail(BaseModel):
+    """Structured capabilities and engines estimated from the incoming user request."""
+
+    capabilities: dict[str, float] = Field(default_factory=dict)
+    provenance: Literal["estimated_from_request"] = "estimated_from_request"
+    input_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    output_modalities: list[str] = Field(default_factory=lambda: ["text"])
+    required_engines: list[str] = Field(default_factory=lambda: ["language"])
+    complexity: ComplexityLevel = "low"
+    required_tools: list[str] = Field(default_factory=list)
+    decision_engine: str = "deterministic"
+    decision_engine_version: str = "deterministic-rules-v1"
+
+
+class RejectedCandidateSummary(BaseModel):
+    model_id: str
+    reason: str
+
+
+class SelectionRationale(BaseModel):
+    """Verified capability match, rejection evidence, and runtime constraints applied."""
+
+    summary: str
+    matched_verified_capabilities: list[str] = Field(default_factory=list)
+    rejected_candidates: list[RejectedCandidateSummary] = Field(default_factory=list)
+    runtime_status: str = "unknown"
+    hardware_constraints_applied: str = ""
+    fallback_occurred: bool = False
+    fallback_reason: str | None = None
+
+
 class RoutingDecision(BaseModel):
     request_id: str | None = None
     conversation_id: uuid.UUID | None = None
@@ -143,6 +174,8 @@ class RoutingDecision(BaseModel):
     decision_fallback: dict[str, Any] | None = None
     decision_latency_ms: float | None = None
     decision_latency_source: LatencySource = "unavailable"
+    request_analysis: RequestAnalysisDetail | None = None
+    selection_rationale: SelectionRationale | None = None
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

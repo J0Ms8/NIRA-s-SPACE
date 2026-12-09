@@ -4,7 +4,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import Settings
 from app.core.registry.service import ModelRegistryService, is_model_governance_routable
-from app.core.router.schemas import FallbackRecord, RoutingDecision, TaskAnalysis
+from app.core.router.schemas import (
+    FallbackRecord,
+    RejectedCandidateSummary,
+    RequestAnalysisDetail,
+    RoutingDecision,
+    SelectionRationale,
+    TaskAnalysis,
+)
 from app.storage.models import ModelRecordORM
 
 _ENGINE_CAPABILITIES = {
@@ -61,6 +68,153 @@ def _trace_fields(
         "decision_latency_ms": analysis.decision_latency_ms,
         "decision_latency_source": analysis.decision_latency_source,
     }
+
+
+def _extract_laya_capability_scores(analysis: TaskAnalysis) -> dict[str, float]:
+    """Derive bounded capability intensity weights from TaskAnalysis & Laya primitives."""
+    scores: dict[str, float] = {}
+    complexity_weight = {"low": 0.35, "medium": 0.65, "high": 0.92}.get(
+        analysis.complexity, 0.5
+    )
+
+    for cap in analysis.required_capabilities:
+        if cap == "chat":
+            scores["language"] = max(scores.get("language", 0.0), 0.7)
+        elif cap != "streaming":
+            scores[cap] = max(scores.get(cap, 0.0), 0.85)
+    for cap in analysis.preferred_capabilities:
+        scores[cap] = max(scores.get(cap, 0.0), complexity_weight)
+
+    intent_val = (
+        str(analysis.intent.value)
+        if hasattr(analysis.intent, "value")
+        else str(analysis.intent)
+    )
+    if intent_val == "math_reasoning":
+        scores["mathematics"] = max(scores.get("mathematics", 0.0), 0.9)
+        scores["reasoning"] = max(scores.get("reasoning", 0.0), 0.85)
+    elif intent_val.startswith("code_"):
+        scores["code"] = max(scores.get("code", 0.0), 0.9)
+    elif intent_val in ("logical_reasoning", "scientific_reasoning", "complex_reasoning"):
+        scores["reasoning"] = max(scores.get("reasoning", 0.0), 0.9)
+
+    if analysis.requires_reasoning:
+        scores["reasoning"] = max(scores.get("reasoning", 0.0), complexity_weight)
+    if analysis.requires_tools:
+        scores["tool_calling"] = max(scores.get("tool_calling", 0.0), 0.85)
+    if analysis.requires_web:
+        scores["web_research"] = max(scores.get("web_research", 0.0), 0.85)
+    if "image" in analysis.modality:
+        scores["vision"] = max(scores.get("vision", 0.0), 0.95)
+    if "audio" in analysis.modality:
+        scores["audio"] = max(scores.get("audio", 0.0), 0.95)
+
+    # Blend Laya measured primitive scores/probabilities when available
+    if isinstance(analysis.laya_decisions, dict):
+        nouls = analysis.laya_decisions.get("nouls")
+        if isinstance(nouls, dict):
+            for key, mapped in (
+                ("requires_tools", "tool_calling"),
+                ("requires_web", "web_research"),
+                ("requires_reasoning", "reasoning"),
+            ):
+                val = nouls.get(key)
+                if isinstance(val, dict) and isinstance(val.get("p_true"), (int, float)):
+                    p = round(min(1.0, max(0.0, float(val["p_true"]))), 3)
+                    if p >= 0.1 or mapped in scores:
+                        scores[mapped] = max(scores.get(mapped, 0.0), p)
+        if isinstance(analysis.classification_confidence, (int, float)) and scores:
+            conf = round(min(1.0, max(0.0, float(analysis.classification_confidence))), 3)
+            scores.setdefault("language", conf)
+
+    if not scores:
+        scores["language"] = 0.6
+    return {k: round(v, 3) for k, v in sorted(scores.items())}
+
+
+def _build_request_analysis(analysis: TaskAnalysis, settings: Settings) -> RequestAnalysisDetail:
+    engines: list[str] = ["language"]
+    if "image" in analysis.modality:
+        engines.append("vision")
+    if "audio" in analysis.modality:
+        engines.append("audio")
+    if analysis.requires_tools or "code" in analysis.preferred_capabilities:
+        engines.append("code_or_tools")
+    if analysis.requires_web:
+        engines.append("web_research")
+
+    tools: list[str] = []
+    if analysis.requires_tools:
+        tools.append("function_calling")
+    if analysis.requires_web:
+        tools.append("web_search")
+
+    output_mods = ["audio"] if analysis.intent == "audio_generation" else ["text"]
+    engine_ver = (
+        settings.laya_checkpoint
+        if analysis.decision_engine.startswith("laya")
+        else f"{analysis.decision_engine}-rules-v1"
+    )
+    if settings.laya_revision and analysis.decision_engine.startswith("laya"):
+        engine_ver = f"{settings.laya_checkpoint}@{settings.laya_revision}"
+
+    return RequestAnalysisDetail(
+        capabilities=_extract_laya_capability_scores(analysis),
+        provenance="estimated_from_request",
+        input_modalities=list(analysis.modality),
+        output_modalities=output_mods,
+        required_engines=list(dict.fromkeys(engines)),
+        complexity=analysis.complexity,
+        required_tools=tools,
+        decision_engine=analysis.decision_engine,
+        decision_engine_version=engine_ver,
+    )
+
+
+def _build_selection_rationale(
+    *,
+    summary: str,
+    chosen: ModelRecordORM | None,
+    analysis: TaskAnalysis,
+    candidates_summary: list[dict[str, Any]],
+    fallback: FallbackRecord,
+    settings: Settings,
+) -> SelectionRationale:
+    needed = set(analysis.required_capabilities) | set(analysis.preferred_capabilities)
+    matched = (
+        [c for c in (chosen.capabilities or []) if c in needed or c in ("text", "chat")]
+        if chosen is not None
+        else []
+    )
+    rejected = [
+        RejectedCandidateSummary(
+            model_id=str(item["model_id"]),
+            reason="; ".join(item.get("eligibility_reasons") or ["ineligible"]),
+        )
+        for item in candidates_summary
+        if (chosen is None or item["model_id"] != chosen.id) and item.get("eligibility_reasons")
+    ][:10]
+    runtime_status = (
+        f"{chosen.runtime}: {chosen.health_status} (runtime_available={chosen.runtime_available})"
+        if chosen is not None
+        else "no_eligible_runtime_candidate"
+    )
+    if settings.environment in ("development", "test"):
+        hw_str = (
+            f"profile={settings.dev_model_profile}, "
+            f"local_gpu_max_vram_gb={settings.local_gpu_max_vram_gb}"
+        )
+    else:
+        hw_str = f"profile={settings.prod_model_profile}, resident_per_gpu_cap=141.0GB"
+    return SelectionRationale(
+        summary=summary,
+        matched_verified_capabilities=list(dict.fromkeys(matched)),
+        rejected_candidates=rejected,
+        runtime_status=runtime_status,
+        hardware_constraints_applied=hw_str,
+        fallback_occurred=fallback.occurred,
+        fallback_reason=fallback.reason,
+    )
 
 
 class ModelSelector:
@@ -237,6 +391,17 @@ class ModelSelector:
                 policy_copy["validated_model"] = None
                 policy_copy["rejection_reason"] = reason
 
+            req_detail = _build_request_analysis(analysis, self.settings)
+            no_cand_fb = FallbackRecord(occurred=False)
+            sel_rationale = _build_selection_rationale(
+                summary=reason,
+                chosen=None,
+                analysis=analysis,
+                candidates_summary=candidates_summary,
+                fallback=no_cand_fb,
+                settings=self.settings,
+            )
+
             return RoutingDecision(
                 request_id=request_id,
                 conversation_id=conversation_id,
@@ -256,7 +421,7 @@ class ModelSelector:
                 selected_runtime_model_id=None,
                 runtime=None,
                 selection_reason=reason,
-                fallback=FallbackRecord(occurred=False),
+                fallback=no_cand_fb,
                 fallback_available=False,
                 execution_supported=False,
                 unsupported_reason=reason,
@@ -264,6 +429,8 @@ class ModelSelector:
                 classification_method=analysis.classification_method,
                 classification_confidence=analysis.classification_confidence,
                 context_summary=analysis.context_summary,
+                request_analysis=req_detail,
+                selection_rationale=sel_rationale,
                 **_trace_fields(analysis, candidates_summary, policy_override=policy_copy),
             )
 
@@ -366,6 +533,16 @@ class ModelSelector:
                 f"verified capabilities={hard_caps} and profile='{self.settings.dev_model_profile}'"
             )
 
+        req_detail = _build_request_analysis(analysis, self.settings)
+        sel_rationale = _build_selection_rationale(
+            summary=sel_reason,
+            chosen=chosen,
+            analysis=analysis,
+            candidates_summary=candidates_summary,
+            fallback=fallback_record,
+            settings=self.settings,
+        )
+
         return RoutingDecision(
             request_id=request_id,
             conversation_id=conversation_id,
@@ -393,5 +570,7 @@ class ModelSelector:
             classification_method=analysis.classification_method,
             classification_confidence=analysis.classification_confidence,
             context_summary=analysis.context_summary,
+            request_analysis=req_detail,
+            selection_rationale=sel_rationale,
             **_trace_fields(analysis, candidates_summary, policy_override=policy_copy),
         )

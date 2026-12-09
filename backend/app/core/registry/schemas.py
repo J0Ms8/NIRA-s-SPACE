@@ -181,6 +181,21 @@ class ModelsHealthResponse(BaseModel):
 
 class ModelDiscoverRequest(BaseModel):
     include_vllm: bool = False
+    register_new: bool = True
+
+
+class ModelDiscoverOnboardRequest(BaseModel):
+    runtime: Literal["ollama", "vllm"]
+    runtime_model_id: str = Field(min_length=1, max_length=256)
+    name: str | None = Field(default=None, max_length=128)
+
+
+class RuntimeDiscoveryStatus(BaseModel):
+    runtime: str
+    configured_targets: int = 0
+    reachable: bool = False
+    discovered_count: int = 0
+    detail: str = ""
 
 
 class DiscoveredModelItem(BaseModel):
@@ -188,7 +203,7 @@ class DiscoveredModelItem(BaseModel):
     name: str
     runtime: str
     runtime_model_id: str
-    registration_status: Literal["registered", "already_registered"]
+    registration_status: Literal["registered", "already_registered", "discovered_unregistered"]
     enabled: bool
     routable: bool
     status: str
@@ -197,14 +212,22 @@ class DiscoveredModelItem(BaseModel):
     availability_status: str
     modalities: ModelModalities
     capabilities: list[str]
+    capability_provenance: dict[str, list[str]] = Field(
+        default_factory=lambda: {"declared": [], "inferred": [], "verified": []}
+    )
     context_window: int | None = None
     quantization: str = "unknown"
+    size_bytes: int | None = None
+    parameter_size: str | None = None
+    family: str | None = None
 
 
 class ModelDiscoveryResponse(BaseModel):
+    checked_at: datetime | None = None
     runtime_reachable: bool
     discovered_count: int
     registered_new_count: int
     already_registered_count: int
+    runtimes: list[RuntimeDiscoveryStatus] = Field(default_factory=list)
     items: list[DiscoveredModelItem] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)

@@ -1,0 +1,137 @@
+# ==============================================================================
+# NIRA SPACE — RTX 5080 Laptop Development Profile (16 GB VRAM / ~14.5 GB WDDM usable)
+# Strict hardware rules:
+#   - max_vram_gb = 16.0 (~14.5 GB usable under Windows WDDM)
+#   - Tensor Parallelism is forbidden in local development (TP = 1 only)
+#   - Heavy candidates start unavailable & unvalidated until pulled and verified locally
+# ==============================================================================
+
+environment: development
+hardware_constraints:
+  gpu_name: "NVIDIA GeForce RTX 5080 Laptop GPU"
+  max_vram_gb: 16.0
+  usable_vram_gb: 14.5
+  max_concurrent_medium_models_on_gpu: 1
+  excluded_local_models:
+    - id: "qwen3.6:35b"
+      reason: "35B weights exceed 16 GB VRAM even in 4-bit quantization without severe host RAM offloading"
+
+profiles:
+  dev-rtx5080:
+    description: "NVIDIA RTX 5080 Laptop GPU (16 GB VRAM, ~14.5 GB usable WDDM) for local experimentation"
+    models:
+      - id: "nira-rtx5080-qwen3-14b"
+        name: "Qwen3 14B (RTX 5080 Candidate)"
+        description: "Higher-capacity local reasoning/chat candidate for 16 GB VRAM RTX 5080 laptops; stays unvalidated until pulled and verified"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "qwen3:14b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "chat", "reasoning", "code", "tool_calling", "streaming"]
+        estimated_size_gb: 9.3
+        estimated_vram_gb: 12.2
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 16.0
+        residency_policy: "resident_on_demand"
+        status: "unavailable"
+        priority: 85
+        context_window: 16384
+        max_concurrency: 1
+        experimental_local: true
+        inference_config:
+          temperature: 0.25
+          kv_cache_gb_per_seq: 1.5
+          shadow_candidate: true
+
+      - id: "nira-rtx5080-general"
+        name: "NIRA General (RTX 5080 Fast)"
+        description: "Fast small quantized model for baseline comparison and low-latency routing checks"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "qwen2.5:0.5b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["text"]
+        capabilities: ["text", "chat", "streaming", "json_mode"]
+        estimated_size_gb: 0.37
+        estimated_vram_gb: 0.9
+        quantization: "Q4_K_M"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 16.0
+        residency_policy: "resident_on_demand"
+        status: "available"
+        priority: 40
+        context_window: 8192
+        max_concurrency: 4
+        experimental_local: false
+        inference_config:
+          temperature: 0.3
+          kv_cache_gb_per_seq: 0.15
+
+      - id: "nira-rtx5080-vision"
+        name: "NIRA Vision (RTX 5080)"
+        description: "Multimodal vision-language candidate for local RTX 5080 image tests"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "llava:7b"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text", "image"]
+          output: ["text"]
+        capabilities: ["text", "chat", "vision", "streaming"]
+        estimated_size_gb: 4.41
+        estimated_vram_gb: 6.2
+        quantization: "Q4_0"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 16.0
+        residency_policy: "resident_on_demand"
+        status: "unavailable"
+        priority: 70
+        context_window: 4096
+        max_concurrency: 1
+        experimental_local: true
+        inference_config:
+          temperature: 0.2
+          kv_cache_gb_per_seq: 0.5
+
+      - id: "nira-rtx5080-embed"
+        name: "NIRA Embed (RTX 5080)"
+        description: "Local 1024-d embedding model for pgvector RAG"
+        provider: "ollama"
+        runtime: "ollama"
+        runtime_model_id: "mxbai-embed-large:latest"
+        endpoint: "${OLLAMA_BASE_URL}"
+        modalities:
+          input: ["text"]
+          output: ["embedding"]
+        capabilities: ["embedding"]
+        estimated_size_gb: 0.62
+        estimated_vram_gb: 1.0
+        quantization: "F16"
+        gpu_assignment:
+          device_ids: [0]
+          tensor_parallel_size: 1
+          nvlink_required: false
+          max_vram_gb: 16.0
+        residency_policy: "cpu_fallback"
+        status: "available"
+        priority: 30
+        context_window: 512
+        max_concurrency: 4
+        experimental_local: false
+        inference_config:
+          kv_cache_gb_per_seq: 0.05

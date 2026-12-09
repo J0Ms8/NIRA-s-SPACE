@@ -922,7 +922,13 @@ export function ChatWorkspace() {
                   </div>
 
                   {turn.routing && (
-                    <RoutingDecisionPanel decision={turn.routing} />
+                    <RoutingDecisionPanel
+                      decision={turn.routing}
+                      conversationId={activeConvId}
+                      messageId={turn.localId}
+                      executionId={turn.executionId ?? null}
+                      requestId={turn.requestId ?? null}
+                    />
                   )}
 
                   {resolvedBadges.length > 0 && (
@@ -1043,6 +1049,7 @@ export function ChatWorkspace() {
             <RoutingDecisionPanel
               decision={previewDecision}
               defaultExpanded={true}
+              enableFeedback={false}
             />
           </div>
         )}

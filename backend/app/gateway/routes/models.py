@@ -3,6 +3,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.registry.schemas import (
+    DiscoveredModelItem,
+    ModelDiscoverOnboardRequest,
     ModelDiscoverRequest,
     ModelDiscoveryResponse,
     ModelPublicResponse,
@@ -70,7 +72,10 @@ async def discover_models(
     registry: ModelRegistryService = Depends(_get_registry),
 ) -> ModelDiscoveryResponse:
     effective_include_vllm = include_vllm or (payload.include_vllm if payload else False)
-    result = await registry.discover_from_runtimes(db, include_vllm=effective_include_vllm)
+    register_new = payload.register_new if payload is not None else True
+    result = await registry.discover_from_runtimes(
+        db, include_vllm=effective_include_vllm, register_new=register_new
+    )
     await write_audit_log(
         db,
         action="models.discover",
@@ -81,6 +86,7 @@ async def discover_models(
         ip_address=request.client.host if request.client else None,
         details={
             "include_vllm": effective_include_vllm,
+            "register_new": register_new,
             "runtime_reachable": result.runtime_reachable,
             "discovered_count": result.discovered_count,
             "registered_new_count": result.registered_new_count,
@@ -88,6 +94,39 @@ async def discover_models(
         },
     )
     return result
+
+
+@router.post("/discover/onboard", response_model=DiscoveredModelItem)
+async def onboard_discovered_model(
+    payload: ModelDiscoverOnboardRequest,
+    request: Request,
+    admin: AuthActor = Depends(require_admin),
+    _scopes: AuthActor = Depends(require_scopes("models:write")),
+    _rl: AuthActor = Depends(enforce_rate_limit),
+    db: AsyncSession = Depends(get_db),
+    registry: ModelRegistryService = Depends(_get_registry),
+) -> DiscoveredModelItem:
+    try:
+        item = await registry.onboard_discovered_model(
+            db,
+            runtime=payload.runtime,
+            runtime_model_id=payload.runtime_model_id,
+            display_name=payload.name,
+        )
+    except ModelNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    await write_audit_log(
+        db,
+        action="models.discover.onboard",
+        resource_type="model",
+        resource_id=item.model_id,
+        status="success",
+        user_id=admin.user_id,
+        ip_address=request.client.host if request.client else None,
+        details={"runtime": item.runtime, "runtime_model_id": item.runtime_model_id},
+    )
+    return item
 
 
 @router.get("/{model_id}", response_model=ModelPublicResponse)

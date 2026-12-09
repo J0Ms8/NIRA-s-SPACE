@@ -112,6 +112,7 @@ class DiscoveredRuntimeModel:
     runtime_model_id: str
     modalities: ModelModalities
     capabilities: list[str]
+    size_bytes: int | None
     estimated_size_gb: float
     estimated_vram_gb: float
     quantization: str
@@ -120,6 +121,8 @@ class DiscoveredRuntimeModel:
     parameter_size: str | None
     loaded_in_memory: bool
     artifact: DetectedModelArtifact
+    declared_capabilities: list[str] = field(default_factory=list)
+    inferred_capabilities: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -127,6 +130,7 @@ class RuntimeDiscoveryResult:
     runtime_reachable: bool = False
     models: list[DiscoveredRuntimeModel] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    runtime_statuses: list[dict[str, object]] = field(default_factory=list)
 
 
 class RuntimeModelDiscoveryProvider(ModelDiscoveryProvider):
@@ -189,11 +193,32 @@ class RuntimeModelDiscoveryProvider(ModelDiscoveryProvider):
         targets = self._configured_targets(include_vllm=use_vllm)
         result = RuntimeDiscoveryResult()
 
+        runtime_counters: dict[str, dict[str, object]] = {
+            "ollama": {
+                "runtime": "ollama",
+                "configured_targets": 0,
+                "reachable": False,
+                "discovered_count": 0,
+                "detail": "not configured",
+            },
+            "vllm": {
+                "runtime": "vllm",
+                "configured_targets": 0,
+                "reachable": False,
+                "discovered_count": 0,
+                "detail": "disabled (include_vllm=false)" if not use_vllm else "not configured",
+            },
+        }
+
         for runtime, endpoint in targets:
+            stat = runtime_counters[runtime]
+            stat["configured_targets"] = int(stat["configured_targets"]) + 1
             adapter, owns_adapter = self._acquire_adapter(runtime, endpoint)
             try:
                 listed = await adapter.list_models()
                 result.runtime_reachable = True
+                stat["reachable"] = True
+                count_for_target = 0
                 for item in listed:
                     model_id = (item.runtime_model_id or "").strip()
                     if not model_id:
@@ -218,6 +243,21 @@ class RuntimeModelDiscoveryProvider(ModelDiscoveryProvider):
                             )
 
                     modalities, capabilities = infer_modalities_and_capabilities(enriched)
+                    declared_caps = [
+                        k
+                        for k, v in (
+                            ("chat", enriched.capabilities.chat),
+                            ("streaming", enriched.capabilities.streaming),
+                            ("tool_calling", enriched.capabilities.tool_calling),
+                            ("vision", enriched.capabilities.vision),
+                            ("embeddings", enriched.capabilities.embeddings),
+                            ("reranking", enriched.capabilities.reranking),
+                            ("reasoning", enriched.capabilities.reasoning),
+                            ("code", enriched.capabilities.code),
+                        )
+                        if v
+                    ]
+                    inferred_caps = [c for c in capabilities if c not in declared_caps]
                     size_gb = (
                         round(max(enriched.size_bytes / (1024**3), 0.01), 2)
                         if enriched.size_bytes and enriched.size_bytes > 0
@@ -246,6 +286,7 @@ class RuntimeModelDiscoveryProvider(ModelDiscoveryProvider):
                             runtime_model_id=model_id,
                             modalities=modalities,
                             capabilities=capabilities,
+                            size_bytes=enriched.size_bytes,
                             estimated_size_gb=size_gb,
                             estimated_vram_gb=vram_gb,
                             quantization=quantization,
@@ -254,16 +295,24 @@ class RuntimeModelDiscoveryProvider(ModelDiscoveryProvider):
                             parameter_size=enriched.parameter_size,
                             loaded_in_memory=bool(enriched.loaded_in_memory),
                             artifact=artifact,
+                            declared_capabilities=declared_caps,
+                            inferred_capabilities=inferred_caps,
                         )
                     )
+                    count_for_target += 1
+                stat["discovered_count"] = int(stat["discovered_count"]) + count_for_target
+                stat["detail"] = f"ok ({stat['discovered_count']} models)"
             except Exception as exc:
                 # Never expose raw internal URLs or stack traces in API-visible discovery errors
                 logger.warning("Runtime discovery failed for %s: %s", runtime, exc)
-                result.errors.append(f"{runtime} runtime unreachable ({type(exc).__name__})")
+                msg = f"{runtime} runtime unreachable ({type(exc).__name__})"
+                result.errors.append(msg)
+                stat["detail"] = msg
             finally:
                 if owns_adapter:
                     await adapter.close()
 
+        result.runtime_statuses = [runtime_counters["ollama"], runtime_counters["vllm"]]
         return result
 
     async def detect_installed_models(self) -> list[DetectedModelArtifact]:

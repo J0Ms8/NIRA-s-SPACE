@@ -23,9 +23,11 @@ from app.gateway.routes.auth import router as auth_router
 from app.gateway.routes.chat import router as chat_router
 from app.gateway.routes.conversations import router as conversations_router
 from app.gateway.routes.embeddings import router as embeddings_router
+from app.gateway.routes.feedback import router as feedback_router
 from app.gateway.routes.files import router as files_router
 from app.gateway.routes.models import router as models_router
 from app.gateway.routes.router import router as router_api_router
+from app.gateway.routes.shadow import router as shadow_router
 from app.gateway.routes.system import router as system_router
 from app.gateway.routes.tasks import router as tasks_router
 from app.gateway.routes.usage import router as usage_router
@@ -185,6 +187,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(admin_users_router)
     app.include_router(models_router)
     app.include_router(router_api_router)
+    app.include_router(feedback_router)
+    app.include_router(shadow_router)
     app.include_router(chat_router)
     app.include_router(embeddings_router)
     app.include_router(tasks_router)

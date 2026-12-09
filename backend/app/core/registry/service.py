@@ -17,6 +17,7 @@ from app.core.registry.schemas import (
     ModelRegisterRequest,
     ModelsHealthResponse,
     ModelUpdateRequest,
+    RuntimeDiscoveryStatus,
     RuntimeHealthSummary,
 )
 from app.inference.errors import (
@@ -314,8 +315,10 @@ class ModelRegistryService:
         db: AsyncSession,
         *,
         include_vllm: bool = False,
+        register_new: bool = True,
+        target_runtime_model: tuple[str, str] | None = None,
     ) -> ModelDiscoveryResponse:
-        """Discover models from reachable runtimes and register uncatalogued ones non-routably."""
+        """Discover models from reachable runtimes and optionally register non-routably."""
         provider = RuntimeModelDiscoveryProvider(
             self.settings,
             adapter_manager=self.adapter_manager,
@@ -343,6 +346,15 @@ class ModelRegistryService:
             existing = existing_by_runtime.get(
                 (found.runtime, found.runtime_model_id)
             ) or existing_by_id.get(slug)
+            provenance = {
+                "declared": list(found.declared_capabilities),
+                "inferred": list(found.inferred_capabilities),
+                "verified": (
+                    list(existing.capabilities or [])
+                    if existing is not None and existing.validation_status == "validated"
+                    else []
+                ),
+            }
 
             if existing is not None:
                 already_registered_count += 1
@@ -361,8 +373,42 @@ class ModelRegistryService:
                         availability_status=existing.availability_status,
                         modalities=ModelModalities.model_validate(existing.modalities),
                         capabilities=list(existing.capabilities or []),
+                        capability_provenance=provenance,
                         context_window=existing.context_window,
                         quantization=existing.quantization,
+                        size_bytes=found.size_bytes,
+                        parameter_size=found.parameter_size,
+                        family=found.family,
+                    )
+                )
+                continue
+
+            should_register = register_new or (
+                target_runtime_model is not None
+                and target_runtime_model == (found.runtime, found.runtime_model_id)
+            )
+            if not should_register:
+                items.append(
+                    DiscoveredModelItem(
+                        model_id=slug,
+                        name=found.runtime_model_id,
+                        runtime=found.runtime,
+                        runtime_model_id=found.runtime_model_id,
+                        registration_status="discovered_unregistered",
+                        enabled=False,
+                        routable=False,
+                        status="discovered",
+                        download_status="downloaded",
+                        validation_status="unvalidated",
+                        availability_status="catalogued",
+                        modalities=found.modalities,
+                        capabilities=list(found.capabilities),
+                        capability_provenance=provenance,
+                        context_window=found.context_window,
+                        quantization=found.quantization,
+                        size_bytes=found.size_bytes,
+                        parameter_size=found.parameter_size,
+                        family=found.family,
                     )
                 )
                 continue
@@ -400,7 +446,7 @@ class ModelRegistryService:
                 context_window=found.context_window,
                 max_concurrency=1,
                 experimental_local=False,
-                inference_config={},
+                inference_config={"capability_provenance": provenance},
                 model_family=found.family,
                 parameter_count=found.parameter_size,
                 download_status="downloaded",
@@ -427,20 +473,65 @@ class ModelRegistryService:
                     availability_status=row.availability_status,
                     modalities=found.modalities,
                     capabilities=list(found.capabilities),
+                    capability_provenance=provenance,
                     context_window=row.context_window,
                     quantization=row.quantization,
+                    size_bytes=found.size_bytes,
+                    parameter_size=found.parameter_size,
+                    family=found.family,
                 )
             )
 
         await db.flush()
+        runtime_statuses = [
+            RuntimeDiscoveryStatus.model_validate(s) for s in discovery.runtime_statuses
+        ]
         return ModelDiscoveryResponse(
+            checked_at=now,
             runtime_reachable=discovery.runtime_reachable,
             discovered_count=len(discovery.models),
             registered_new_count=registered_new_count,
             already_registered_count=already_registered_count,
+            runtimes=runtime_statuses,
             items=items,
             errors=discovery.errors,
         )
+
+    async def onboard_discovered_model(
+        self,
+        db: AsyncSession,
+        *,
+        runtime: str,
+        runtime_model_id: str,
+        display_name: str | None = None,
+    ) -> DiscoveredModelItem:
+        """Selectively register one discovered model non-routably without duplicating existing."""
+        clean_rt = runtime.strip().lower()
+        clean_model = runtime_model_id.strip()
+        resp = await self.discover_from_runtimes(
+            db,
+            include_vllm=(clean_rt == "vllm"),
+            register_new=False,
+            target_runtime_model=(clean_rt, clean_model),
+        )
+        matched = next(
+            (
+                item
+                for item in resp.items
+                if item.runtime == clean_rt and item.runtime_model_id == clean_model
+            ),
+            None,
+        )
+        if matched is None:
+            raise ModelNotFoundError(
+                f"Model '{clean_model}' was not detected in reachable runtime '{clean_rt}'"
+            )
+        if display_name and display_name.strip():
+            row = await self.get_model(db, matched.model_id)
+            row.name = display_name.strip()
+            await db.flush()
+            matched = matched.model_copy(update={"name": row.name})
+        return matched
 
     async def list_models(
         self,

@@ -288,7 +288,88 @@ export interface RoutingDecision {
   selected_route?: string | null;
   decision_latency_ms: number | null;
   decision_latency_source: MetricProvenance;
+  request_analysis?: RequestAnalysisDetail | null;
+  selection_rationale?: SelectionRationale | null;
   timestamp: string;
+}
+
+export interface RequestAnalysisDetail {
+  capabilities: Record<string, number>;
+  provenance: "estimated_from_request" | string;
+  input_modalities: string[];
+  output_modalities: string[];
+  required_engines: string[];
+  complexity: "low" | "medium" | "high" | string;
+  required_tools: string[];
+  decision_engine: string;
+  decision_engine_version: string;
+}
+
+export interface RejectedCandidateSummary {
+  model_id: string;
+  reason: string;
+}
+
+export interface SelectionRationale {
+  summary: string;
+  matched_verified_capabilities: string[];
+  rejected_candidates: RejectedCandidateSummary[];
+  runtime_status: string;
+  hardware_constraints_applied: string;
+  fallback_occurred: boolean;
+  fallback_reason?: string | null;
+}
+
+export type FeedbackCategory =
+  | "incorrect_task_classification"
+  | "incorrect_capability_requirements"
+  | "wrong_engine"
+  | "wrong_model"
+  | "missing_tool"
+  | "other";
+
+export type FeedbackStatus =
+  | "pending"
+  | "reviewed"
+  | "accepted"
+  | "rejected"
+  | "incorporated_in_evaluation";
+
+export interface RoutingFeedbackCreateRequest {
+  conversation_id?: string | null;
+  message_id?: string | null;
+  request_id?: string | null;
+  execution_id?: string | null;
+  idempotency_key?: string | null;
+  model_id?: string | null;
+  engine_id?: string | null;
+  decision_engine_version?: string | null;
+  original_request_analysis?: Record<string, unknown>;
+  feedback_category: FeedbackCategory;
+  suggested_correction?: {
+    suggested_category?: string | null;
+    suggested_engine?: string | null;
+    suggested_model_id?: string | null;
+  };
+  user_comment?: string | null;
+}
+
+export interface RoutingFeedbackResponse {
+  feedback_id: string;
+  user_id: string;
+  conversation_id: string | null;
+  message_id: string | null;
+  request_id: string | null;
+  execution_id: string | null;
+  model_id: string | null;
+  engine_id: string | null;
+  decision_engine_version: string | null;
+  original_request_analysis: Record<string, unknown>;
+  feedback_category: FeedbackCategory | string;
+  suggested_correction: Record<string, unknown>;
+  user_comment: string | null;
+  status: FeedbackStatus | string;
+  created_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -676,6 +757,21 @@ export interface RetentionPolicyUpsertItem {
 
 export interface ModelDiscoverRequest {
   include_vllm?: boolean;
+  register_new?: boolean;
+}
+
+export interface ModelDiscoverOnboardRequest {
+  runtime: "ollama" | "vllm" | string;
+  runtime_model_id: string;
+  name?: string | null;
+}
+
+export interface RuntimeDiscoveryStatus {
+  runtime: string;
+  configured_targets: number;
+  reachable: boolean;
+  discovered_count: number;
+  detail: string;
 }
 
 export interface DiscoveredModelItem {
@@ -683,7 +779,11 @@ export interface DiscoveredModelItem {
   name: string;
   runtime: string;
   runtime_model_id: string;
-  registration_status: "registered" | "already_registered" | string;
+  registration_status:
+    | "registered"
+    | "already_registered"
+    | "discovered_unregistered"
+    | string;
   enabled: boolean;
   routable: boolean;
   status: string;
@@ -692,15 +792,25 @@ export interface DiscoveredModelItem {
   availability_status: AvailabilityStatus | string;
   modalities: ModelModalities;
   capabilities: string[];
+  capability_provenance?: {
+    declared: string[];
+    inferred: string[];
+    verified: string[];
+  };
   context_window?: number | null;
   quantization?: string;
+  size_bytes?: number | null;
+  parameter_size?: string | null;
+  family?: string | null;
 }
 
 export interface ModelDiscoveryResponse {
+  checked_at?: string | null;
   runtime_reachable: boolean;
   discovered_count: number;
   registered_new_count: number;
   already_registered_count: number;
+  runtimes?: RuntimeDiscoveryStatus[];
   items: DiscoveredModelItem[];
   errors: string[];
 }
