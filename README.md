@@ -57,3 +57,96 @@ uv sync --extra dev
 uv run alembic upgrade head
 uv run pytest -v
 ```
+
+---
+
+## Instalación y Arranque desde Cero (`git clone` hasta `python prueba.py`)
+
+Esta guía permite levantar todo el entorno local de **NIRA SPACE** en una máquina nueva hasta ejecutar `python prueba.py` sin errores.
+
+### Requisitos previos
+
+1. **Git** instalado.
+2. **Docker Desktop** instalado y en ejecución (con soporte para `docker compose`).
+3. **Python 3.10+** (recomendado **3.12+**) disponible en el `PATH` (`python --version`). `prueba.py` usa únicamente la biblioteca estándar de Python, por lo que no requiere crear un virtualenv ni instalar paquetes externos para levantar el stack en Docker.
+4. **Ollama** instalado nativamente en el host (`http://127.0.0.1:11434`) con al menos un modelo descargado para inferencia local (por ejemplo `ollama pull llama3.1:8b` o `ollama pull gemma3:1b`).
+
+### Paso 1 — Clonar el repositorio
+
+```powershell
+git clone https://github.com/J0Ms8/NIRA-s-SPACE.git
+cd NIRA-s-SPACE
+```
+
+### Paso 2 — Crear `.env.development`
+
+Copia la plantilla de desarrollo en la raíz del proyecto:
+
+```powershell
+# Windows (PowerShell)
+Copy-Item .env.development.example .env.development
+```
+
+```bash
+# Linux / macOS
+cp .env.development.example .env.development
+```
+
+La plantilla ya incluye valores listos para desarrollo local (`ENVIRONMENT=development`, `JWT_SECRET_KEY`, PostgreSQL, Redis, MinIO y `NEXT_PUBLIC_API_BASE_URL=http://localhost:8000`).
+
+> **Nota opcional (laptops con 16 GB VRAM / RTX 5080):** si deseas usar el perfil `dev-rtx5080`, ajusta en `.env.development`:
+> ```env
+> DEV_MODEL_PROFILE=dev-rtx5080
+> LOCAL_GPU_MAX_VRAM_GB=16.0
+> ```
+
+### Paso 3 — Verificar Docker Desktop y Ollama
+
+Asegúrate de que Docker Desktop esté encendido y que Ollama esté corriendo con modelos disponibles:
+
+```powershell
+docker info
+ollama list
+```
+
+*(Si no tienes modelos aún en Ollama, descarga uno antes de probar inferencia, por ejemplo `ollama pull gemma3:1b`.)*
+
+### Paso 4 — Validar prerequisitos con `prueba.py --check`
+
+Ejecuta la verificación previa sin iniciar contenedores:
+
+```powershell
+python prueba.py --check
+```
+
+Este comando comprueba la versión de Python, el demonio de Docker, Docker Compose, la existencia y variables obligatorias de `.env.development`, el archivo `infra/docker-compose.yml` y el estado actual de los servicios.
+
+### Paso 5 — Levantar todo el stack con `python prueba.py`
+
+```powershell
+python prueba.py
+```
+
+`prueba.py` realiza automáticamente:
+1. Validación de prerequisitos y configuración.
+2. Construcción e inicio de `postgres`, `redis` y `minio` (esperando a que estén `healthy`).
+3. Ejecución de migraciones de Alembic (`alembic upgrade head`).
+4. Construcción e inicio de `backend` y `frontend` con espera de healthchecks.
+5. Impresión de los endpoints activos al finalizar.
+
+Comandos útiles adicionales:
+
+```powershell
+# Iniciar reutilizando imágenes Docker ya construidas (más rápido)
+python prueba.py --no-build
+
+# Detener únicamente los servicios iniciados por el lanzador (sin borrar volúmenes)
+python prueba.py --stop
+```
+
+### URLs locales disponibles
+
+- **Frontend:** `http://localhost:3000`
+- **Backend API:** `http://localhost:8000`
+- **Documentación OpenAPI:** `http://localhost:8000/docs`
+- **MinIO Console:** `http://localhost:9001`
